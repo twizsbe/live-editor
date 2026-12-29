@@ -155,6 +155,7 @@ struct Shot {
 	int64_t ts, number;
 	double blue; // 0 = scene A (red), 1 = scene B (blue), -1 = nothing on screen
 };
+static uint32_t lagged = 0; // pictures OBS itself was too slow to draw
 static std::vector<Shot> shots;
 static std::vector<float> sound;
 static int64_t soundStart = 0;
@@ -252,8 +253,11 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	}
 	CHECK(early == 0, "nothing shows before the delay has passed (%zu early pictures)", early);
 	CHECK(judged > 250, "%zu pictures checked", judged);
-	CHECK(wrongDelay == 0, "every picture is exactly %.2f s late (%zu wrong)", delay / 1e9, wrongDelay);
-	CHECK(jumps == 0, "no picture dropped or repeated (%zu)", jumps);
+	// On a slow PC, OBS repeats a picture it had no time to draw. Each one can
+	// show twice: when it is recorded, and when it is played back.
+	printf("  OBS itself skipped %u pictures\n", lagged);
+	CHECK(wrongDelay <= 2 * lagged, "every picture is exactly %.2f s late (%zu wrong)", delay / 1e9, wrongDelay);
+	CHECK(jumps <= 4 * lagged, "no other picture dropped or repeated (%zu)", jumps);
 	CHECK(wrongScene == 0, "every cut lands on its exact picture (%zu wrong)", wrongScene);
 	// OBS eases its fade in and out, so only the middle has a known value.
 	CHECK(fadeFrames >= 13 && !fadeRises && std::fabs(midFade - 0.5) < 0.05 && lastFade < 0.05,
@@ -434,6 +438,7 @@ int main(int argc, char **argv)
 		if (!ok)
 			break;
 		const int64_t started = (int64_t)os_gettime_ns();
+		const uint32_t laggedBefore = obs_get_lagged_frames();
 		auto onFrame = [&](int64_t after) { return t0 + (started + after - t0) / FRAME * FRAME; };
 		const int64_t c1 = onFrame(4 * SEC), c2 = onFrame(6300 * MS), c3 = onFrame(9 * SEC), c4 = onFrame(9200 * MS);
 		os_sleep_ms(7000);
@@ -462,6 +467,7 @@ int main(int argc, char **argv)
 			printf("  %s holds %.1f MB for %.0f s\n", t.name.c_str(), t.bytes / 1e6, es.delay / 1e9);
 		obs_remove_raw_video_callback(onVideo, nullptr);
 		audio_output_disconnect(obs_get_audio(), 0, onAudio, nullptr);
+		lagged = obs_get_lagged_frames() - laggedBefore;
 		checkRun(started, e.delay(), c1, c2, c3, c4, c5, c6, clip);
 		e.stop();
 		os_sleep_ms(300);
