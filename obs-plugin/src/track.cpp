@@ -17,7 +17,6 @@ constexpr int64_t DECODE_AHEAD = 200 * MS;
 constexpr size_t MAX_PICTURES = 16;
 // Decoded packets are kept this long, so there is always a keyframe before the
 // playhead for review to start from.
-constexpr int64_t KEEP_DECODED = 2500 * MS;
 
 // ---------------------------------------------------------------------------
 // "Tap": a private source wrapped around the scene. OBS renders it into its
@@ -386,7 +385,7 @@ std::vector<Packet> Track::packets(int64_t after, int64_t t) const
 
 void Track::trimPackets(int64_t play)
 {
-	for (; next_ > 0 && packets_.front().ts < play - KEEP_DECODED; next_--) {
+	for (; next_ > 0 && packets_.front().ts < play - REWIND; next_--) {
 		packetBytes_ -= packets_.front().data->size();
 		packets_.pop_front();
 	}

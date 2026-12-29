@@ -23,20 +23,25 @@ Needs OBS 33. On OBS 30 the off-air scenes are recorded without sound.
 - It plays on OBS's monitoring device (Settings > Audio). If OBS's desktop audio
   records that same device, desktop audio is left out of the stream while you
   listen. Pick another monitoring device to avoid that.
-- The Timeline preview panel shows the blue line's picture, or the moment under
-  the mouse. The camera pictures show the same moment, and live otherwise.
+- The blue line stays where you put it, also after the red line has passed it. What
+  went out in the last minute can still be played.
+- The Timeline preview panel and the camera pictures show the moment at the blue
+  line. Without a blue line, the pictures are live and the panel shows the next shot.
+- Scroll over the timeline, or use - and +, to zoom. Shift and scroll moves sideways.
 - Click a scene in OBS as usual. Viewers stay on the timeline, and the click
   becomes a cut on it.
 - To change what already happened: click a camera's picture and drag across the
   part it should cover. Drag block edges to move a cut, right-click to remove it.
-- To move a part: drag its block. Its picture and sound go along, and the camera
+- To move a part: hold A and drag it. Without A that works too, unless a camera's
+  picture is selected. Its picture and sound go along, and the camera
   before or after it fills the old place. Right-click a block to split it, or to go
   back and show another camera's side of the same moment right after it.
   Right-click a moved part to put it back, remove it or change its volume. Only what hasn't gone
-  out yet can be moved, and a moved part covers what the cameras saw at its new place.
+  out yet can be moved, what went out in the last minute can be shown again, and a moved part covers what the cameras saw at its new place.
 - Drop files on the Music or Sound effects track, as many as you like. A song
-  stops where the next one starts; effects can overlap. Drag to move, drag the
-  right edge to trim, right-click for volume or to remove. Cuts don't affect them.
+  stops where the next one starts; effects can overlap. Drag to move, drag
+  either end to trim, drag the dots in the top corners to fade in or out. Right-click
+  to split, fade, set the volume or remove. Cuts don't affect them.
 - Drop a video on the Videos track to cover the cameras with it. Its sound takes
   the place of all live sound; right-click it to keep live sound on. A video
   without sound leaves live sound on.

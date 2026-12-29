@@ -1,5 +1,10 @@
 #include "timeline-view.hpp"
 #include "engine.hpp"
+#include <QApplication>
+#include <QKeyEvent>
+#include <QToolButton>
+#include <QWheelEvent>
+#include <cmath>
 #include <QContextMenuEvent>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -17,6 +22,8 @@ constexpr double HEADER = 116;  // track names and volumes
 constexpr double RULER = 39;
 constexpr double ROW = 32;
 constexpr double GAP = 5;
+constexpr double HANDLE = 9;    // fade handles sit this far inside
+constexpr int64_t CLOSEST = 5 * SEC;
 
 QString clockText(int64_t ns)
 {
@@ -70,6 +77,25 @@ TimelineView::TimelineView(QWidget *parent) : QWidget(parent)
 	videoVolume->setValue(100);
 	musicVolume = slider("timelineVolume", tr("Volume of the music track"));
 	effectsVolume = slider("timelineEffectsVolume", tr("Volume of the sound effects track"));
+	auto button = [this](const char *name, const QString &text, const QString &tip, double factor) {
+		auto *b = new QToolButton(this);
+		b->setObjectName(name);
+		b->setText(text);
+		b->setToolTip(tip);
+		b->setAutoRepeat(true);
+		b->setFocusPolicy(Qt::NoFocus);
+		connect(b, &QToolButton::clicked, this, [this, factor] {
+			const QRectF v = cameras();
+			const double c = cursor_ == NONE ? -1 : xOf(cursor_);
+			zoom(factor, c >= v.left() && c <= v.right() ? c : v.center().x());
+		});
+		return b;
+	};
+	zoomOut_ = button("timelineZoomOut", QStringLiteral("\u2212"), tr("Zoom out (or scroll down over the timeline)"), 1 / 0.7);
+	zoomIn_ = button("timelineZoomIn", "+", tr("Zoom in, to get at short sounds (or scroll up over the timeline)"), 0.7);
+	zoomOut_->setGeometry(6, 1, 26, 19);
+	zoomIn_->setGeometry(34, 1, 26, 19);
+	qApp->installEventFilter(this); // the A key counts wherever the keyboard is
 }
 
 void TimelineView::setBrush(int track)
@@ -122,39 +148,104 @@ void TimelineView::resizeEvent(QResizeEvent *)
 void TimelineView::newPage()
 {
 	pageStart_ = cursor_ = NONE;
+	zoomed_ = 0;
 }
 
-void TimelineView::setCursor(int64_t t)
+void TimelineView::placeCursor(int64_t t)
 {
 	const Engine &e = Engine::get();
-	const int64_t first = std::max(e.playhead() + 300 * MS, e.startedAt()), last = e.liveEdge() - 300 * MS;
+	const int64_t first = e.rewindLimit(), last = e.liveEdge() - 300 * MS;
 	cursor_ = t == NONE || first > last ? NONE : std::clamp(t, first, last);
 	update();
 }
 
-void TimelineView::pointCursor(double x)
+void TimelineView::pointCursor(double x, bool done)
 {
-	setCursor(timeAt(x));
+	placeCursor(timeAt(x));
 	if (cursor_ != NONE)
-		emit cursorMoved(cursor_);
+		emit cursorMoved(cursor_, done);
 }
 
 int64_t TimelineView::lookingAt(int &track) const
 {
-	track = paintFrom_ != NONE ? brush_ : -1;
-	return hovered();
+	track = brush_;
+	if (paintFrom_ == NONE || mouse_.x() < cameras().left())
+		return NONE;
+	const Engine &e = Engine::get();
+	return std::clamp(timeAt(mouse_.x()), e.startedAt(), std::max(e.startedAt(), e.liveEdge() - 1));
 }
 
 // The page holds twice the delay, so the red line and "happening now" both
 // have room to move. Never turns while something is being dragged.
 void TimelineView::turnPage()
 {
-	const Engine &e = Engine::get();
-	pageLength_ = 2 * e.delay();
-	const int64_t live = e.liveEdge();
+	Engine &e = Engine::get();
+	const int64_t live = e.liveEdge(), whole = 2 * e.delay();
+	if (zoomed_) {
+		pageLength_ = zoomed_;
+		// The blue line stays in sight while it plays.
+		if (cursor_ != NONE && e.review() && e.review()->playing() && !busy() &&
+		    (cursor_ < pageStart_ || cursor_ > pageStart_ + pageLength_ * 97 / 100))
+			pageStart_ = cursor_ - pageLength_ / 20;
+		const int64_t first = std::max(e.startedAt(), e.playhead() - whole) - pageLength_ / 20;
+		pageStart_ = std::clamp(pageStart_, first, std::max(first, live + e.delay() - pageLength_));
+		return;
+	}
+	pageLength_ = whole;
 	const bool full = live > pageStart_ + pageLength_ * 97 / 100;
 	if (pageStart_ == NONE || (full && !busy()))
 		pageStart_ = e.playhead() - pageLength_ * 5 / 100;
+}
+
+// Closer to or further from what is at x, which stays where it is.
+void TimelineView::zoom(double factor, double x)
+{
+	const Engine &e = Engine::get();
+	if (!e.running() || pageStart_ == NONE || busy())
+		return;
+	const QRectF v = cameras();
+	const int64_t t = timeAt(x), length = std::max(std::min(CLOSEST, 2 * e.delay()), int64_t(double(pageLength_) * factor));
+	if (length >= 2 * e.delay()) {
+		if (zoomed_)
+			pageStart_ = NONE;
+		zoomed_ = 0;
+	} else {
+		zoomed_ = pageLength_ = length;
+		pageStart_ = t - int64_t(std::clamp((x - v.left()) / v.width(), 0.0, 1.0) * double(length));
+	}
+	update();
+}
+
+void TimelineView::wheelEvent(QWheelEvent *ev)
+{
+	const QPoint d = ev->angleDelta();
+	const bool sideways = std::abs(d.x()) > std::abs(d.y()) || (ev->modifiers() & Qt::ShiftModifier);
+	if (!sideways) {
+		zoom(std::pow(0.8, d.y() / 120.0), ev->position().x());
+	} else if (zoomed_ && !busy()) {
+		pageStart_ -= int64_t(double(d.x() ? d.x() : d.y()) / 120 * double(pageLength_) / 8);
+		update();
+	}
+	ev->accept();
+}
+
+bool TimelineView::eventFilter(QObject *, QEvent *ev)
+{
+	const bool was = holdingA_;
+	if (ev->type() == QEvent::KeyPress || ev->type() == QEvent::ShortcutOverride) {
+		auto *k = static_cast<QKeyEvent *>(ev);
+		if (k->key() == Qt::Key_A && !(k->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)))
+			holdingA_ = true;
+	} else if (ev->type() == QEvent::KeyRelease) {
+		auto *k = static_cast<QKeyEvent *>(ev);
+		if (k->key() == Qt::Key_A && !k->isAutoRepeat())
+			holdingA_ = false;
+	} else if (ev->type() == QEvent::ApplicationDeactivate) {
+		holdingA_ = false;
+	}
+	if (was != holdingA_)
+		update();
+	return false;
 }
 
 double TimelineView::xOf(int64_t t) const
@@ -167,15 +258,6 @@ int64_t TimelineView::timeAt(double x) const
 {
 	const QRectF v = cameras();
 	return pageStart_ + int64_t(std::clamp((x - v.left()) / v.width(), 0.0, 1.0) * double(pageLength_));
-}
-
-int64_t TimelineView::hovered() const
-{
-	if (mouse_.x() < cameras().left() || pageStart_ == NONE)
-		return NONE;
-	const int64_t t = timeAt(mouse_.x());
-	const Engine &e = Engine::get();
-	return t >= e.startedAt() && t < e.liveEdge() ? t : NONE;
 }
 
 int64_t TimelineView::cutNear(double x) const
@@ -238,6 +320,35 @@ std::vector<TimelineView::Drawn> TimelineView::drawnClips() const
 	return out;
 }
 
+bool TimelineView::canFade(const Drawn &d) const
+{
+	return (d.clip.lane == Lane::Music || d.clip.lane == Lane::Effects) && !d.clip.done && d.rect.width() >= 48 && d.rect.height() >= 16;
+}
+
+double TimelineView::fadeX(const Drawn &d, bool in) const
+{
+	return in ? std::min(xOf(d.clip.start + d.clip.fadeIn) + HANDLE, d.rect.right() - HANDLE)
+		  : std::max(xOf(d.clip.end - d.clip.fadeOut) - HANDLE, d.rect.left() + HANDLE);
+}
+
+// The top corners fade, the ends trim, anywhere else moves it.
+TimelineView::Grip TimelineView::gripAt(const Drawn &d, const QPointF &p) const
+{
+	if (holdingA_)
+		return Grip::Move;
+	if (canFade(d) && p.y() < d.rect.top() + 12) {
+		if (std::abs(p.x() - fadeX(d, false)) < GRAB)
+			return Grip::FadeOut;
+		if (std::abs(p.x() - fadeX(d, true)) < GRAB && !d.clip.started)
+			return Grip::FadeIn;
+	}
+	if (d.rect.width() <= 3 * GRAB)
+		return Grip::Move;
+	return d.rect.right() - p.x() < GRAB                     ? Grip::End
+	       : p.x() - d.rect.left() < GRAB && !d.clip.started ? Grip::Start
+								 : Grip::Move;
+}
+
 const TimelineView::Drawn *TimelineView::hit(const std::vector<Drawn> &clips, const QPointF &p) const
 {
 	const Drawn *found = nullptr; // the last one is drawn on top
@@ -287,10 +398,37 @@ void TimelineView::paintClips(QPainter &p, const QColor &ink, const QColor &quie
 		fill.setAlphaF(c.done ? 0.2f : c.id == clip_ ? 0.8f : 0.5f);
 		p.setBrush(fill);
 		p.drawRoundedRect(b, 4, 4);
+		QColor grip = ink;
+		grip.setAlphaF(0.75f);
+		if (canFade(clips[i])) {
+			// The shape of the sound: what is above the line is faded away.
+			const double in = std::min(xOf(c.start + c.fadeIn), b.right()), out = std::max(xOf(c.end - c.fadeOut), b.left());
+			QColor away = palette().color(QPalette::Window);
+			away.setAlphaF(0.6f);
+			p.setPen(Qt::NoPen);
+			p.setBrush(away);
+			if (c.fadeIn > 0)
+				p.drawPolygon(QPolygonF({b.bottomLeft(), b.topLeft(), QPointF(in, b.top())}));
+			if (c.fadeOut > 0)
+				p.drawPolygon(QPolygonF({b.bottomRight(), b.topRight(), QPointF(out, b.top())}));
+			p.setPen(QPen(grip, 1.5));
+			if (c.fadeIn > 0)
+				p.drawLine(b.bottomLeft(), QPointF(in, b.top()));
+			if (c.fadeOut > 0)
+				p.drawLine(QPointF(out, b.top()), b.bottomRight());
+		}
+		if (!c.done && b.width() > 3 * GRAB) {
+			const double tall = std::min(14.0, b.height() - 6);
+			p.setPen(Qt::NoPen);
+			p.setBrush(grip);
+			if (!c.started)
+				p.drawRoundedRect(QRectF(b.left() + 2, b.center().y() - tall / 2, 3, tall), 1.5, 1.5);
+			p.drawRoundedRect(QRectF(b.right() - 5, b.center().y() - tall / 2, 3, tall), 1.5, 1.5);
+		}
 		const QString file = QString::fromStdString(c.path);
 		const QString name = c.footage ? tr("%1, from %2").arg(file, clockText(c.footage->from - Engine::get().startedAt()))
 					       : QFileInfo(file).completeBaseName();
-		QRectF text = b.intersected(row(c.lane)).adjusted(6, 0, -6, 0);
+		QRectF text = b.intersected(row(c.lane)).adjusted(9, 0, -8, 0);
 		if (text.width() < 30 && c.lane == Lane::Effects) {
 			// Too short to write on: beside it, up to the next sound.
 			double room = 140;
@@ -303,6 +441,13 @@ void TimelineView::paintClips(QPainter &p, const QColor &ink, const QColor &quie
 		if (text.width() > 16 && b.height() > 12)
 			p.drawText(text, Qt::AlignVCenter | Qt::AlignLeft,
 				   p.fontMetrics().elidedText(name, Qt::ElideRight, int(text.width())));
+		if (canFade(clips[i])) {
+			p.setPen(QPen(palette().color(QPalette::Window), 1));
+			p.setBrush(ink);
+			if (!c.started)
+				p.drawEllipse(QPointF(fadeX(clips[i], true), b.top() + 5), 4, 4);
+			p.drawEllipse(QPointF(fadeX(clips[i], false), b.top() + 5), 4, 4);
+		}
 	}
 	if (drop_.x() >= cameras().left()) {
 		const QRectF r = row(laneAt(drop_.y()));
@@ -397,6 +542,9 @@ void TimelineView::paintEvent(QPaintEvent *)
 		p.drawText(QRectF(x - 30, 18, 60, 15), Qt::AlignCenter, clockText(t));
 	}
 
+	p.setPen(holdingA_ ? ink : quiet);
+	p.drawText(QRectF(8, 21, HEADER - 10, 16), Qt::AlignVCenter | Qt::AlignLeft, tr("A + drag: move"));
+
 	// The two moving lines.
 	const double bottom = row(Lane::Effects).bottom();
 	auto line = [&](double x, const QPen &pen, const QString &label) {
@@ -409,8 +557,8 @@ void TimelineView::paintEvent(QPaintEvent *)
 	};
 	line(liveX, QPen(ink, 1.5, Qt::DashLine), tr("Happening now"));
 	line(playX, QPen(QColor("#e5484d"), 2), tr("Going out now"));
-	if (cursor_ != NONE && cursor_ < e.playhead())
-		cursor_ = NONE; // it has gone out
+	if (cursor_ != NONE && cursor_ < std::min(pageStart_, e.rewindLimit()))
+		cursor_ = NONE; // long gone
 	const double cx = cursor_ == NONE ? -1 : xOf(cursor_);
 	if (cx >= v.left() && cx <= v.right()) {
 		const QColor blue("#3d9bff");
@@ -442,23 +590,27 @@ void TimelineView::mousePressEvent(QMouseEvent *ev)
 	pressX_ = x;
 	if (mouse_.y() < RULER) {
 		scrubbing_ = true;
-		pointCursor(x);
+		pointCursor(x, false);
 		return;
 	}
 	const auto clips = drawnClips();
 	if (const Drawn *d = hit(clips, ev->position()); d || !onCameras(mouse_.y())) {
 		if (!d || d->clip.done)
 			return;
-		// The right edge trims; on a very short one the whole of it moves.
-		trimming_ = d->rect.width() > 3 * GRAB && d->rect.right() - x < GRAB;
+		grip_ = gripAt(*d, mouse_);
+		gripX_ = grip_ == Grip::Start   ? x - xOf(d->clip.start)
+			 : grip_ == Grip::End     ? x - xOf(d->clip.end)
+			 : grip_ == Grip::FadeIn  ? x - xOf(d->clip.start + d->clip.fadeIn)
+			 : grip_ == Grip::FadeOut ? x - xOf(d->clip.end - d->clip.fadeOut)
+						  : 0;
 		clip_ = d->clip.id;
 		clipGrab_ = timeAt(x) - d->clip.start;
 		return;
 	}
-	const int64_t cut = cutNear(x);
+	const int64_t cut = holdingA_ ? NONE : cutNear(x);
 	if (cut != NONE)
 		dragging_ = cut;
-	else if (brush_ >= 0)
+	else if (brush_ >= 0 && !holdingA_)
 		paintFrom_ = std::min(timeAt(x), e.liveEdge());
 	else
 		carrying_ = blockAt(x, block_);
@@ -472,7 +624,7 @@ void TimelineView::mouseMoveEvent(QMouseEvent *ev)
 	if (!e.running())
 		return;
 	if (scrubbing_) {
-		pointCursor(mouse_.x());
+		pointCursor(mouse_.x(), false);
 		return;
 	}
 	if (pressX_ >= 0 && std::abs(mouse_.x() - pressX_) < 4 && (ev->buttons() & Qt::LeftButton)) {
@@ -484,7 +636,7 @@ void TimelineView::mouseMoveEvent(QMouseEvent *ev)
 		bool started = false;
 		for (auto &c : e.clips().list())
 			started = started || (c.id == clip_ && c.started);
-		if (started && !trimming_) {
+		if (started && grip_ == Grip::Move) {
 			clip_ = -1;
 			emit refused(tr("That one is already playing. Right-click it to stop it, "
 					"or drag its right edge to end it sooner."));
@@ -492,27 +644,31 @@ void TimelineView::mouseMoveEvent(QMouseEvent *ev)
 			emit refused(tr("That part has already gone out."));
 		}
 	}
-	const int64_t at = timeAt(mouse_.x()), soonest = e.lockedUntil() + 50 * MS;
+	const int64_t at = timeAt(mouse_.x());
 	if (dragging_ != NONE) {
 		const int64_t to = std::min(at, e.liveEdge());
 		if (e.edl().moveCut(dragging_, to, e.lockedUntil()))
 			dragging_ = to;
 	}
-	if (clip_ >= 0 && trimming_)
-		e.clips().trim(clip_, std::max(at, soonest), e.lockedUntil());
-	else if (clip_ >= 0)
-		e.clips().move(clip_, laneAt(mouse_.y()), std::max(at - clipGrab_, soonest), e.lockedUntil());
+	if (clip_ >= 0)
+		dragClip(mouse_.x());
 	const auto clips = drawnClips();
 	if (const Drawn *d = hit(clips, mouse_); mouse_.y() >= RULER && (d || !onCameras(mouse_.y()))) {
-		const bool edge = d && d->rect.width() > 3 * GRAB && d->rect.right() - mouse_.x() < GRAB;
-		setCursor(trimming_ || edge ? Qt::SizeHorCursor : d ? Qt::SizeAllCursor : Qt::ArrowCursor);
-		setToolTip(d ? QString("%1  (%2)").arg(QFileInfo(QString::fromStdString(d->clip.path)).fileName(),
-						       clockText(d->clip.end - d->clip.start))
-			     : QString());
+		const Grip g = clip_ >= 0 ? grip_ : d && !d->clip.done ? gripAt(*d, mouse_) : Grip::Move;
+		setCursor(g == Grip::Start || g == Grip::End ? Qt::SizeHorCursor
+			  : g != Grip::Move                    ? Qt::PointingHandCursor
+			  : d                                  ? Qt::SizeAllCursor
+							       : Qt::ArrowCursor);
+		auto seconds = [](int64_t ns) { return QString::number(double(ns) / 1e9, 'f', 1); };
+		setToolTip(!d                   ? QString()
+			   : g == Grip::FadeIn  ? tr("Fade in: %1 s. Drag to change.").arg(seconds(d->clip.fadeIn))
+			   : g == Grip::FadeOut ? tr("Fade out: %1 s. Drag to change.").arg(seconds(d->clip.fadeOut))
+						: QString("%1  (%2 s)").arg(QFileInfo(QString::fromStdString(d->clip.path)).fileName(),
+									     seconds(d->clip.end - d->clip.start)));
 	} else {
 		setToolTip({});
-		setCursor(dragging_ != NONE || cutNear(mouse_.x()) != NONE ? Qt::SizeHorCursor
-			  : brush_ >= 0                                    ? Qt::CrossCursor
+		setCursor(dragging_ != NONE || (!holdingA_ && cutNear(mouse_.x()) != NONE) ? Qt::SizeHorCursor
+			  : brush_ >= 0 && !holdingA_                                    ? Qt::CrossCursor
 			  : onCameras(mouse_.y()) && timeAt(mouse_.x()) > e.playhead() && at < e.liveEdge()
 				  ? Qt::SizeAllCursor
 				  : Qt::ArrowCursor);
@@ -525,16 +681,16 @@ void TimelineView::mouseReleaseEvent(QMouseEvent *ev)
 	if (ev->button() != Qt::LeftButton)
 		return;
 	const int64_t from = paintFrom_;
-	const bool click = pressX_ >= 0 && !scrubbing_, carried = carrying_ && !click;
+	const bool click = pressX_ >= 0 || scrubbing_, carried = carrying_ && !click;
 	pressX_ = -1;
 	scrubbing_ = false;
 	dragging_ = paintFrom_ = NONE;
 	carrying_ = false;
 	clip_ = -1;
-	trimming_ = false;
+	grip_ = Grip::Move;
 	Engine &e = Engine::get();
 	if (click && e.running())
-		pointCursor(ev->position().x());
+		pointCursor(ev->position().x(), true);
 	if (carried && e.running())
 		dropBlock(ev->position().x());
 	if (click || from == NONE || !e.running())
@@ -557,6 +713,26 @@ void TimelineView::mouseReleaseEvent(QMouseEvent *ev)
 	update();
 }
 
+void TimelineView::dragClip(double x)
+{
+	Engine &e = Engine::get();
+	const int64_t locked = e.lockedUntil(), soonest = locked + 50 * MS, at = timeAt(x - gripX_);
+	for (auto &c : e.clips().list()) {
+		if (c.id != clip_)
+			continue;
+		if (grip_ == Grip::End)
+			e.clips().trim(clip_, std::max(at, soonest), locked);
+		else if (grip_ == Grip::Start)
+			e.clips().trimStart(clip_, std::max(at, soonest), locked);
+		else if (grip_ == Grip::FadeIn)
+			e.clips().setFades(clip_, at - c.start, c.fadeOut);
+		else if (grip_ == Grip::FadeOut)
+			e.clips().setFades(clip_, c.fadeIn, c.end - at);
+		else
+			e.clips().move(clip_, laneAt(mouse_.y()), std::max(at - clipGrab_, soonest), locked);
+	}
+}
+
 // Moves the footage in the block to where it was dropped.
 void TimelineView::dropBlock(double x)
 {
@@ -575,7 +751,12 @@ void TimelineView::cameraMenu(QContextMenuEvent *ev)
 	Engine &e = Engine::get();
 	QMenu menu(this);
 	Block b{};
-	const bool on = blockAt(ev->pos().x(), b);
+	bool on = false;
+	for (auto &k : e.edl().blocks(e.rewindLimit(), e.liveEdge()))
+		if (timeAt(ev->pos().x()) >= k.start && timeAt(ev->pos().x()) < k.end) {
+			b = k;
+			on = true;
+		}
 	const int64_t t = timeAt(ev->pos().x()), cut = cutNear(ev->pos().x());
 	QAction *split = menu.addAction(tr("Split here"));
 	split->setEnabled(on && cut == NONE && t > e.lockedUntil());
@@ -603,7 +784,7 @@ void TimelineView::cameraMenu(QContextMenuEvent *ev)
 			emit refused(tr("Too late to remove that cut, it is already going out."));
 	}
 	for (auto &[action, track] : others)
-		if (picked == action && e.addFootage(track, std::max(b.start, e.playhead()), b.end, std::max(b.end, e.lockedUntil() + 100 * MS)) < 0)
+		if (picked == action && e.addFootage(track, std::max(b.start, e.rewindLimit()), b.end, std::max(b.end, e.lockedUntil() + 100 * MS)) < 0)
 			emit refused(tr("That part can't be shown again. It is too short, or it has just gone out."));
 	update();
 }
@@ -621,6 +802,9 @@ void TimelineView::contextMenuEvent(QContextMenuEvent *ev)
 		return;
 	}
 	QMenu menu(this);
+	const int64_t at = timeAt(ev->pos().x());
+	QAction *split = menu.addAction(tr("Split here"));
+	split->setEnabled(!d->clip.done && at > e.lockedUntil());
 	const bool video = d->clip.lane == Lane::Video || d->clip.footage, playing = d->clip.started && !d->clip.done;
 	QAction *remove = menu.addAction(video ? playing ? tr("Stop this part") : tr("Remove this part")
 					 : playing ? tr("Stop this sound")
@@ -638,8 +822,24 @@ void TimelineView::contextMenuEvent(QContextMenuEvent *ev)
 		a->setCheckable(true);
 		a->setChecked(int(d->clip.volume * 100 + 0.5f) == percent);
 	}
+	QMenu *fades[2] = {menu.addMenu(tr("Fade in")), menu.addMenu(tr("Fade out"))};
+	fades[0]->setEnabled(!d->clip.started);
+	for (int out : {0, 1})
+		for (int ms : {0, 500, 1000, 2000, 3000, 5000, 10000}) {
+			QAction *a = fades[out]->addAction(ms ? tr("%1 seconds").arg(ms / 1000.0) : tr("Off"));
+			a->setData(ms);
+			a->setCheckable(true);
+			a->setChecked((out ? d->clip.fadeOut : d->clip.fadeIn) == ms * MS);
+		}
 	QAction *picked = menu.exec(ev->globalPos());
-	if (picked == remove)
+	if (picked == split) {
+		if (picked && e.splitClip(d->clip.id, at) < 0)
+			emit refused(tr("It can't be split there. That is too close to its end, or already going out."));
+	} else if (picked && picked->parent() == fades[0])
+		e.clips().setFades(d->clip.id, picked->data().toInt() * MS, d->clip.fadeOut);
+	else if (picked && picked->parent() == fades[1])
+		e.clips().setFades(d->clip.id, d->clip.fadeIn, picked->data().toInt() * MS);
+	else if (picked == remove)
 		e.clips().remove(d->clip.id);
 	else if (picked && picked == back) {
 		if (!e.putBack(d->clip.id))

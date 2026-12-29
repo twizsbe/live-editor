@@ -27,6 +27,11 @@ struct ClipInfo {
 	bool hasPicture, hasSound;
 	bool keepLive; // video: live sound stays on under it
 	FootagePtr footage;
+	int64_t offset = 0; // how far into the file it starts
+	int64_t fadeIn = 0, fadeOut = 0; // of its sound
+	bool joined = false; // the same file simply goes on after it
+	int64_t origin() const { return start - offset; } // where the whole file would start
+	float gain(int64_t t) const; // what the fades do at t
 	Media media() const { return {path, footage}; }
 };
 
@@ -37,6 +42,11 @@ public:
 	int add(const Media &media, Lane lane, int64_t start, uint32_t rate, int64_t lockedUntil);
 	bool move(int id, Lane lane, int64_t start, int64_t lockedUntil);
 	bool trim(int id, int64_t end, int64_t lockedUntil);
+	bool trimStart(int id, int64_t start, int64_t lockedUntil);
+	// Makes two of it, which play as one until something is changed.
+	// Returns the second one's id, or -1.
+	int split(int id, int64_t at, uint32_t rate, int64_t lockedUntil);
+	void setFades(int id, int64_t in, int64_t out);
 	void setVolume(int id, float volume);
 	void setKeepLive(int id, bool keep);
 	bool remove(int id); // also stops one that is playing
@@ -62,6 +72,7 @@ private:
 		ClipInfo info;
 		int64_t wantedEnd; // before the next song cuts it short
 		float playedVolume;
+		bool ready; // `sound` is at the right place
 		std::unique_ptr<Music> sound;
 	};
 	void settle(); // works out every `end`

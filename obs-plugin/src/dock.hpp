@@ -51,6 +51,8 @@ private:
 	void placeAtBottom();
 	void placeMonitor();
 	void showMonitor();
+	bool waitForPicture();
+	void countPicture(const SmallPicturePtr &p);
 	void rememberTicks();
 	void pickMusic(const QString &path);
 	void showPictures();
@@ -88,7 +90,12 @@ private:
 	QTimer timer_, playTimer_; // the second runs only while the blue line plays
 	QString musicPath_;
 	QStringList savedScenes_;
-	int64_t messageUntil_ = 0;
+	int64_t messageUntil_ = 0, missingSince_ = 0;
+	bool playOn_ = false; // after the blue line is let go
+	int plays_ = 0;
+	SmallPicturePtr shown_;
+	int shownCount_ = 0;
+	int64_t firstShown_ = 0, lastShown_ = 0, longestWait_ = 0;
 	bool placed_ = false, monitorPlaced_ = false;
 };
 

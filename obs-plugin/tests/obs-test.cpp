@@ -266,6 +266,47 @@ static void checkClips(const char *song, const char *effect)
 			off = std::max(off, std::fabs(l2[i] - 8000 / 32768. * sin(2 * M_PI * MUSIC * (i + 1234 * RATE / 1000) / RATE)));
 		CHECK(off < 0.001, "a song can be reviewed from any point, to the sample (off by %.4f)", off);
 	}
+	{
+		// One song split twice with its middle moved away, against the same song by hand.
+		ClipRow cut;
+		const int a = cut.add(song, Lane::Music, SEC, RATE, 0);
+		const int64_t s1 = 1700 * MS + 12345, s2 = 2300 * MS + 6789;
+		const int b = cut.split(a, s1, RATE, 0), c = cut.split(b, s2, RATE, 0);
+		CHECK(b >= 0 && c >= 0 && cut.list().size() == 3 && cut.split(a, SEC + 20 * MS, RATE, 0) < 0 &&
+			      cut.split(c, 3 * SEC, RATE, 5 * SEC) < 0,
+		      "a song splits, but not at its very edge or once it has gone out");
+		auto play = [&](ClipRow &r) {
+			std::vector<float> l(size_t(5 * RATE)), right(l.size());
+			for (size_t i = 0; i < l.size(); i += 480) {
+				float *out[2] = {&l[i], &right[i]};
+				r.mixInto((int64_t)i * SEC / RATE, out, 480, RATE, {1, 1, 1, 1});
+			}
+			return l;
+		};
+		auto song_ = [&](int64_t t, int64_t origin) { return 8000 / 32768. * sin(2 * M_PI * MUSIC * double(t - origin) / 1e9); };
+		const auto whole = play(cut);
+		double off = 0;
+		for (size_t i = size_t(1.05 * RATE); i < size_t(2.9 * RATE); i++)
+			off = std::max(off, std::fabs(whole[i] - song_((int64_t)i * SEC / RATE, SEC)));
+		CHECK(off < 0.02, "the parts play on as if it was never split (off by %.4f)", off);
+
+		ClipRow edit;
+		const int d = edit.add(song, Lane::Music, SEC, RATE, 0);
+		CHECK(edit.trimStart(d, 1500 * MS, 0) && edit.trim(d, 2500 * MS, 0) && edit.list()[0].start == 1500 * MS &&
+			      edit.list()[0].end == 2500 * MS && !edit.trimStart(d, 1600 * MS, 2 * SEC),
+		      "a song is trimmed at both ends");
+		edit.trimStart(d, 0, 0);
+		CHECK(edit.list()[0].start == SEC && edit.trimStart(d, 1500 * MS, 0), "and gets its beginning back, no more");
+		edit.setFades(d, 400 * MS, 200 * MS);
+		const auto faded = play(edit);
+		off = 0;
+		for (size_t i = size_t(1.4 * RATE); i < size_t(2.6 * RATE); i++) {
+			const int64_t t = (int64_t)i * SEC / RATE;
+			const double g = std::clamp(std::min(double(t - 1500 * MS) / (400 * MS), double(2500 * MS - t) / (200 * MS)), 0.0, 1.0);
+			off = std::max(off, std::fabs(faded[i] - g * song_(t, SEC)));
+		}
+		CHECK(off < 0.01, "it starts at the right place, fades in and out evenly (off by %.4f)", off);
+	}
 	row.prune(4 * SEC);
 	CHECK(row.list().size() == 1, "sounds long gone are forgotten");
 	sound.clear();
@@ -280,6 +321,8 @@ static int64_t numberIn(const SmallPicture &p)
 			n |= 1ll << b;
 	return n;
 }
+
+static int64_t numberIn(const std::vector<uint8_t> &bgrx, int width, int height);
 
 // The second playhead: what the editor hears and sees, away from the stream.
 static std::vector<float> heard;
@@ -348,6 +391,20 @@ static void checkReview(Engine &e, int64_t phoneBeep, int64_t shown)
 				 std::llabs(t0 + n * FRAME - p->ts) > FRAME / 2;
 		}
 	CHECK(wrong == 0, "review shows the exact picture of either camera (%d wrong)", wrong);
+
+	// The red line going past changes nothing for a minute.
+	{
+		const int64_t gone = e.playhead() - 1500 * MS;
+		SmallPicturePtr p;
+		r->look(HOME, gone);
+		for (int i = 0; i < 300 && !(p = r->seen(HOME, gone)); i++)
+			os_sleep_ms(5);
+		e.playReview(gone);
+		const int64_t at = r->position();
+		r->pause();
+		CHECK(p && std::llabs(t0 + numberIn(p->bgrx, p->width, p->height) * FRAME - gone) <= FRAME && std::llabs(at - gone) < 200 * MS,
+		      "what has just gone out can still be seen sharp and played");
+	}
 
 	// Played as the panel does, across a cut to the other camera.
 	const int64_t cut = shown - 500 * MS, from = cut - 1500 * MS, began = (int64_t)os_gettime_ns();
@@ -677,7 +734,7 @@ static void checkFootage(Engine &e, const video_scale_info &conv)
 	const ClipInfo moved = e.clips().list().back();
 	SmallPicturePtr seen;
 	for (int i = 0; i < 100 && !seen; i++) {
-		r->lookAtFile(1001, c1 + by + SEC / 2, moved.media(), moved.start);
+		r->lookAtFile(1001, c1 + by + SEC / 2, moved.media(), moved.origin());
 		os_sleep_ms(5);
 		seen = r->seen(1001, c1 + by + SEC / 2);
 	}

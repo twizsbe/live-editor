@@ -15,6 +15,9 @@ struct Packet {
 	bool key;
 };
 
+// How long what has gone out can still be looked at and used again.
+constexpr int64_t REWIND = 60ll * 1000000000;
+
 struct Footage {
 	int track;
 	bool moved = false;          // taken off the timeline, not a copy

@@ -147,10 +147,17 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	for (QWidget *w : {static_cast<QWidget *>(this), static_cast<QWidget *>(monitor_)})
 		connect(new QShortcut(Qt::Key_Space, w, nullptr, nullptr, Qt::WidgetWithChildrenShortcut),
 			&QShortcut::activated, this, &Dock::playOrPause);
-	connect(view_, &TimelineView::cursorMoved, this, [](int64_t t) {
+	connect(view_, &TimelineView::cursorMoved, this, [this](int64_t t, bool done) {
+		// Silent while it is dragged, then on from there.
 		Engine &e = Engine::get();
-		if (e.review() && e.review()->playing())
+		if (e.review() && e.review()->playing() && !done) {
+			e.pauseReview();
+			playOn_ = true;
+		} else if (done && (playOn_ || (e.review() && e.review()->playing()))) {
+			playOn_ = false;
 			e.playReview(t);
+			playTimer_.start(8);
+		}
 	});
 	connect(hear_, &QComboBox::currentIndexChanged, this, [this] {
 		if (Review *r = Engine::get().review())
@@ -178,10 +185,16 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 		Review *r = Engine::get().review();
 		if (!r || !r->playing()) {
 			playTimer_.stop();
+			// To tell from a log whether it ran smoothly.
+			if (shownCount_ > 30)
+				blog(LOG_INFO, "[timeline] preview played %d pictures in %.1f s, longest wait %.0f ms", shownCount_,
+				     double(lastShown_ - firstShown_) / 1e9, double(longestWait_) / 1e6);
+			shownCount_ = 0;
 			return;
 		}
 		showMonitor();
-		view_->update();
+		if (++plays_ % 4 == 0)
+			view_->update();
 	});
 	refreshTransitions();
 	showRunning(false);
@@ -501,13 +514,13 @@ void Dock::playOrPause()
 		return;
 	}
 	if (view_->cursor() == NONE)
-		view_->setCursor(e.playhead() + SEC);
+		view_->placeCursor(e.playhead() + SEC);
 	if (view_->cursor() == NONE) {
 		say(tr("There is nothing recorded to play yet."));
 		return;
 	}
 	const std::string desktop = e.playReview(view_->cursor());
-	playTimer_.start(16); // as smooth as the screen
+	playTimer_.start(8); // so no picture is shown late
 	if (!desktop.empty())
 		say(tr("While you listen, viewers don't get \"%1\", or they would hear this too.")
 			    .arg(QString::fromStdString(desktop)));
@@ -523,7 +536,7 @@ void Dock::showMonitor()
 		return;
 	const int64_t playhead = e.playhead();
 	if (r->playing()) {
-		view_->setCursor(r->position());
+		view_->follow(r->position());
 		int next = -1;
 		int64_t cut = 0;
 		if (hear_->currentData().toInt() < 0) {
@@ -537,7 +550,7 @@ void Dock::showMonitor()
 	}
 	play_->setText(r->playing() ? tr("Pause") : tr("Play"));
 	int track = -1;
-	int64_t t = r->playing() ? NONE : view_->lookingAt(track);
+	int64_t t = view_->lookingAt(track);
 	if (t == NONE) {
 		t = view_->cursor();
 		track = hear_->currentData().toInt();
@@ -559,10 +572,14 @@ void Dock::showMonitor()
 	};
 	if (ClipInfo c; track < 0 && e.clips().videoAt(t, c)) {
 		const int id = 1000 + c.id; // apart from the cameras
-		r->lookAtFile(id, t, c.media(), c.start);
+		r->lookAtFile(id, t, c.media(), c.origin());
 		const SmallPicturePtr p = r->seen(id, t);
-		if (!p && r->playing())
-			return; // the last picture stays until this one is ready
+		if (!p && waitForPicture())
+			return;
+		if (p) {
+			missingSince_ = 0;
+			countPicture(p);
+		}
 		monitor_->setPicture(p, caption(QFileInfo(QString::fromStdString(c.path)).completeBaseName()),
 				     false);
 		return;
@@ -574,15 +591,44 @@ void Dock::showMonitor()
 		if (c.id == track)
 			name = c.name;
 	SmallPicturePtr p;
-	if (t > playhead) { // older pictures are only kept small
+	const bool sharp = t >= e.rewindLimit(); // older pictures are only kept small
+	if (sharp) {
 		r->look(track, t);
 		p = r->seen(track, t);
 	}
-	if (!p && r->playing() && t > playhead)
+	if (!p && sharp && waitForPicture())
 		return;
+	if (p) {
+		missingSince_ = 0;
+		countPicture(p);
+	}
 	if (!p)
 		p = e.pictureAt(track, t);
 	monitor_->setPicture(p, caption(name), false);
+}
+
+// The last picture stays until the right one is ready, rather than a blurry one
+// flashing by. Not for long when dragging, where any picture beats none.
+bool Dock::waitForPicture()
+{
+	const int64_t now = (int64_t)os_gettime_ns();
+	if (!missingSince_)
+		missingSince_ = now;
+	const Review *r = Engine::get().review();
+	return (r && r->playing()) || now - missingSince_ < 200 * MS;
+}
+
+void Dock::countPicture(const SmallPicturePtr &p)
+{
+	if (!Engine::get().review()->playing() || p == shown_)
+		return;
+	shown_ = p;
+	const int64_t now = (int64_t)os_gettime_ns();
+	if (!shownCount_++)
+		firstShown_ = now, longestWait_ = 0;
+	else
+		longestWait_ = std::max(longestWait_, now - lastShown_);
+	lastShown_ = now;
 }
 
 void Dock::showNextVideo(const ClipInfo &video)
@@ -591,7 +637,7 @@ void Dock::showNextVideo(const ClipInfo &video)
 		nextVideo_ = video.id;
 		nextVideoPicture_ = nullptr;
 		FilePicture first;
-		if (VideoReader file(video.media(), 480, 270); file.ok() && file.at(0, first)) {
+		if (VideoReader file(video.media(), 480, 270); file.ok() && file.at(video.offset, first)) {
 			auto p = std::make_shared<SmallPicture>();
 			p->width = first.width;
 			p->height = first.height;
@@ -611,9 +657,8 @@ void Dock::showNextVideo(const ClipInfo &video)
 void Dock::showPictures()
 {
 	Engine &e = Engine::get();
-	const int64_t playhead = e.playhead(), at = e.review() && e.review()->playing() ? view_->cursor()
-							  : view_->hovered() != NONE ? view_->hovered()
-							  : view_->cursor();
+	int painted = -1;
+	const int64_t playhead = e.playhead(), looking = view_->lookingAt(painted), at = looking != NONE ? looking : view_->cursor();
 	ClipInfo video;
 	const bool covered = e.clips().videoAt(playhead, video);
 	const int onAir = e.untilOnAir() > 0 ? -1 : !covered ? e.onAir() : video.footage ? video.footage->track : -1;
