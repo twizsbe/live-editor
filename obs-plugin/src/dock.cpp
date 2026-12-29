@@ -273,7 +273,7 @@ void Dock::saveClip()
 	const QString folder = QString::fromUtf8(dir);
 	bfree(dir);
 	os_mkdirs(folder.toUtf8().constData());
-	const QString path = folder + "/" + QDateTime::currentDateTime().toString("'Clip' yyyy-MM-dd HH-mm-ss") + ".mp4";
+	const QString path = folder + "/" + QDateTime::currentDateTime().toString("'Clip' h-mm-ss AP MMM d") + ".mp4";
 	const int64_t saved = e.saveClip(path.toStdString(), length);
 	if (saved <= 0) {
 		say(tr("The clip could not be saved in %1.").arg(folder));

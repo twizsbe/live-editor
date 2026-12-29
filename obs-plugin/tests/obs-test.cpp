@@ -84,7 +84,9 @@ static void registerCam()
 			std::vector<float> buf(480);
 			while (!c->quit) {
 				const int64_t ts = t0 + n * SEC / RATE;
-				if (ts > (int64_t)os_gettime_ns()) {
+				// A little ahead: when a source runs dry for a tick, OBS
+				// itself plays it a tick (21 ms) late from then on.
+				if (ts > (int64_t)os_gettime_ns() + 80 * MS) {
 					os_sleep_ms(2);
 					continue;
 				}
