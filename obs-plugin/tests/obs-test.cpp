@@ -7,20 +7,35 @@
 //
 // Usage: obs-test <obs install prefix> [rounds] [delay in seconds]
 //        obs-test <obs install prefix> -1 <obs-timeline.so>   only check that it loads
+#define _USE_MATH_DEFINES
 #include "engine.hpp"
-#include <X11/Xlib.h>
 #include <cmath>
 #include <complex>
 #include <cstdio>
-#include <obs-nix-platform.h>
 #include <util/bmem.h>
 #include <util/platform.h>
+#ifdef _WIN32
+constexpr const char *GRAPHICS = "libobs-d3d11", *EXT = ".dll";
+#else
+#include <X11/Xlib.h>
+#include <obs-nix-platform.h>
+constexpr const char *GRAPHICS = "libobs-opengl", *EXT = ".so";
+#endif
+
+OBS_DECLARE_MODULE()
+OBS_MODULE_USE_DEFAULT_LOCALE("obs-timeline-test", "en-US")
+bool obs_module_load(void) { return true; }
 
 using namespace tl;
 
 constexpr int W = 640, H = 360, FPS = 30, RATE = 48000, BITS = 20;
 constexpr int64_t FRAME = SEC / FPS;
-constexpr double TONE[2] = {1000, 2000}, MUSIC = 5000;
+// Home, phone, a scene that is not recorded, a mic set up in OBS's global audio,
+// and a mic that is in both scenes.
+enum { HOME, PHONE, SECRET, GLOBAL_MIC, SHARED_MIC, VOICES };
+constexpr double TONE[VOICES] = {1000, 2000, 7000, 3000, 4000};
+constexpr double LOUD[VOICES] = {0.25, 0.25, 0.25, 0.1, 0.1};
+constexpr double MUSIC = 5000, CLIP = 6000;
 static int64_t t0;
 static int failures = 0;
 
@@ -74,7 +89,7 @@ static void registerCam()
 					continue;
 				}
 				for (int k = 0; k < 480; k++, n++)
-					buf[k] = n % RATE < RATE / 10 ? 0.25f * (float)sin(2 * M_PI * TONE[c->which] * (n % RATE) / RATE) : 0.f;
+					buf[k] = n % RATE < RATE / 10 ? (float)LOUD[c->which] * (float)sin(2 * M_PI * TONE[c->which] * (n % RATE) / RATE) : 0.f;
 				obs_source_audio a = {};
 				a.data[0] = a.data[1] = (const uint8_t *)buf.data();
 				a.frames = 480;
@@ -103,15 +118,32 @@ static void registerCam()
 			drawRect((n >> b) & 1 ? 0xFFFFFFFF : 0xFF000000, b * 32, 0, 32, 64);
 	};
 	obs_register_source(&i);
+	static obs_source_info m = i;
+	m.id = "test_mic";
+	m.output_flags = OBS_SOURCE_AUDIO;
+	m.video_render = nullptr;
+	m.get_width = m.get_height = nullptr;
+	obs_register_source(&m);
 }
 
-static obs_scene_t *camScene(const char *name, int which)
+static obs_source_t *mic(const char *name, int which)
+{
+	obs_data_t *s = obs_data_create();
+	obs_data_set_int(s, "which", which);
+	obs_source_t *m = obs_source_create("test_mic", name, s, nullptr);
+	obs_data_release(s);
+	return m;
+}
+
+static obs_scene_t *camScene(const char *name, int which, obs_source_t *sharedMic = nullptr)
 {
 	obs_data_t *s = obs_data_create();
 	obs_data_set_int(s, "which", which);
 	obs_source_t *cam = obs_source_create("test_cam", (std::string(name) + " cam").c_str(), s, nullptr);
 	obs_scene_t *scene = obs_scene_create(name);
 	obs_scene_add(scene, cam);
+	if (sharedMic)
+		obs_scene_add(scene, sharedMic);
 	obs_source_release(cam);
 	obs_data_release(s);
 	return scene;
@@ -161,16 +193,16 @@ static std::complex<double> tone(size_t at, double hz, size_t n = 480)
 	return sum * 2.0 / (double)n;
 }
 
-static void writeMusic(const char *path) // a 3 s tone that loops seamlessly
+static void writeTone(const char *path, double hz, uint32_t seconds)
 {
-	const uint32_t frames = RATE * 3, bytes = frames * 4;
+	const uint32_t frames = RATE * seconds, bytes = frames * 4;
 	FILE *f = fopen(path, "wb");
 	auto u32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
 	auto u16 = [&](uint16_t v) { fwrite(&v, 2, 1, f); };
 	fwrite("RIFF", 4, 1, f), u32(36 + bytes), fwrite("WAVEfmt ", 8, 1, f), u32(16), u16(1), u16(2), u32(RATE),
 		u32(RATE * 4), u16(4), u16(16), fwrite("data", 4, 1, f), u32(bytes);
 	for (uint32_t i = 0; i < frames; i++) {
-		const int16_t v = (int16_t)lrint(8000 * sin(2 * M_PI * MUSIC * i / RATE));
+		const int16_t v = (int16_t)lrint(8000 * sin(2 * M_PI * hz * i / RATE));
 		u16((uint16_t)v), u16((uint16_t)v);
 	}
 	fclose(f);
@@ -178,7 +210,8 @@ static void writeMusic(const char *path) // a 3 s tone that loops seamlessly
 
 // --- the tests --------------------------------------------------------------
 
-static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int64_t c3, int64_t c4)
+static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int64_t c3, int64_t c4, int64_t c5,
+		     int64_t c6, int64_t clip)
 {
 	const int64_t half = 250 * MS;
 	size_t early = 0, judged = 0, wrongDelay = 0, jumps = 0, wrongScene = 0, fadeFrames = 0;
@@ -186,6 +219,8 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	bool fadeRises = false;
 	const Shot *prev = nullptr;
 	for (auto &s : shots) {
+		if (s.ts < started + 2 * FRAME)
+			continue; // still the live scene: the timeline is not up yet
 		if (s.ts < started + delay - FRAME) {
 			early += s.blue >= 0;
 			continue;
@@ -208,7 +243,11 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 		}
 		if (std::llabs(content - (c2 - half)) < 2 * FRAME || std::llabs(content - (c2 + half)) < 2 * FRAME)
 			continue;
-		const bool b = (content >= c1 - MS && content < c2) || (content >= c3 - MS && content < c4 - MS);
+		// Clicks happen between two pictures; either may be the first.
+		if (std::llabs(content - c5) <= FRAME || std::llabs(content - c6) <= FRAME)
+			continue;
+		const bool b = (content >= c1 - MS && content < c2) || (content >= c3 - MS && content < c4 - MS) ||
+			       (content >= c5 && content < c6);
 		wrongScene += b ? s.blue < 0.9 : s.blue > 0.1 || s.blue < 0;
 	}
 	CHECK(early == 0, "nothing shows before the delay has passed (%zu early pictures)", early);
@@ -224,9 +263,10 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	auto sampleAt = [&](int64_t ts) { return (int64_t)llrint((double)(ts - soundStart) * RATE / 1e9); };
 	// Voices: the beep of the scene on air, at the right moment.
 	double leak = 0, worstOnset = 0;
-	int beeps = 0, wrongBeep = 0;
-	for (int64_t i = 0; i + 480 < std::min<int64_t>(sampleAt(started + delay - 100 * MS), (int64_t)sound.size()); i += 480)
-		leak = std::max({leak, std::abs(tone(i, TONE[0])), std::abs(tone(i, TONE[1]))});
+	int beeps = 0, wrongBeep = 0, wrongMic = 0;
+	for (int64_t i = sampleAt(started + 100 * MS); i + 480 < std::min<int64_t>(sampleAt(started + delay - 100 * MS), (int64_t)sound.size()); i += 480)
+		for (double hz : TONE)
+			leak = std::max(leak, std::abs(tone(i, hz)));
 	for (int64_t sec = (started - t0) / SEC + 2;; sec++) {
 		const int64_t content = t0 + sec * SEC, at = sampleAt(content + delay);
 		if (at + RATE / 5 > (int64_t)sound.size())
@@ -234,9 +274,16 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 		if (std::llabs(content - c2) < 2 * half || std::llabs(content - c3) < SEC / 5 || std::llabs(content - c4) < SEC / 5 ||
 		    std::llabs(content - c1) < SEC / 5)
 			continue;
-		const bool b = (content >= c1 && content < c2) || (content >= c3 && content < c4);
+		// Mics are heard on every beep, whichever scene is on. Live sound
+		// beeps at the same moments, so a leak would make them louder.
+		auto level = [&](int voice) { return std::abs(tone(at + 1000, TONE[voice])) / LOUD[voice]; };
+		for (int v : {GLOBAL_MIC, SHARED_MIC})
+			wrongMic += std::fabs(level(v) - 1) > 0.05;
+		if (std::llabs(content - c5) < SEC / 5 || std::llabs(content - c6) < SEC / 5)
+			continue;
+		const bool b = (content >= c1 && content < c2) || (content >= c3 && content < c4) || (content >= c5 && content < c6);
 		beeps++;
-		wrongBeep += std::abs(tone(at + 1000, TONE[b])) < 0.2 || std::abs(tone(at + 1000, TONE[!b])) > 0.02;
+		wrongBeep += std::fabs(level(b) - 1) > 0.05 || level(!b) > 0.05 || level(SECRET) > 0.02;
 		// Onset: slide a 1 ms window until the beep appears.
 		int64_t on = at - 2400;
 		while (on < at + 2400 && std::abs(tone(on, TONE[b], 48)) < 0.12)
@@ -245,7 +292,18 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	}
 	CHECK(leak < 0.005, "no sound leaks out ahead of the delay (peak %.4f)", leak);
 	CHECK(beeps >= 5 && wrongBeep == 0, "sound follows the cuts (%d beeps, %d wrong)", beeps, wrongBeep);
+	CHECK(wrongMic == 0, "a global mic and a mic shared by two scenes are delayed too, once (%d wrong)", wrongMic);
 	CHECK(worstOnset < 5, "sound is within 5 ms of the exact delay (worst %.1f ms)", worstOnset);
+
+	int clipWrong = 0;
+	for (int64_t i = 0; i + 480 < (int64_t)sound.size(); i += 480) {
+		const int64_t in = i - sampleAt(clip + delay); // samples into the sound
+		if (std::llabs(in) < 960 || std::llabs(in - RATE) < 960)
+			continue;
+		const double v = std::abs(tone(i, CLIP));
+		clipWrong += in > 0 && in < RATE ? std::fabs(v - 0.122) > 0.01 : v > 0.005;
+	}
+	CHECK(clipWrong == 0, "a dropped sound plays once, at its moment, straight through a cut (%d wrong)", clipWrong);
 
 	// Music: one steady tone. A skip or repeat of a single sample would turn
 	// its phase by 37 degrees.
@@ -262,11 +320,11 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	CHECK(hi - lo < 0.01, "music volume is steady (%.3f to %.3f)", lo, hi);
 }
 
-static std::string dataDir(const std::string &prefix, const char *module)
+static std::string dataDir(const std::string &prefix, const std::string &module)
 {
-	for (const char *dir : {"/share/obs/obs-modules/core/", "/share/obs/obs-plugins/"})
-		if (os_file_exists((prefix + dir + module).c_str()))
-			return prefix + dir + module;
+	for (const std::string &dir : {prefix + "/share/obs/obs-modules/core/" + module, prefix + "/core/" + module + "/data"})
+		if (os_file_exists(dir.c_str()))
+			return dir;
 	return "";
 }
 
@@ -284,13 +342,17 @@ int main(int argc, char **argv)
 				printf("  obs: %s\n", b);
 		},
 		nullptr);
+#ifndef _WIN32
 	obs_set_nix_platform(OBS_NIX_PLATFORM_X11_EGL);
 	obs_set_nix_platform_display(XOpenDisplay(nullptr));
+#endif
 	if (!obs_startup("en-US", nullptr, nullptr))
 		return 2;
-	obs_add_data_path((prefix + "/share/obs/libobs/").c_str());
+	for (const char *dir : {"/share/obs/libobs/", "/data/libobs/"})
+		if (os_file_exists((prefix + dir).c_str()))
+			obs_add_data_path((prefix + dir).c_str());
 	obs_video_info ovi = {};
-	ovi.graphics_module = "libobs-opengl";
+	ovi.graphics_module = GRAPHICS;
 	ovi.fps_num = FPS;
 	ovi.fps_den = 1;
 	ovi.base_width = ovi.output_width = W;
@@ -308,9 +370,8 @@ int main(int argc, char **argv)
 	for (const char *m : {"obs-transitions", "obs-x264"}) {
 		obs_module_t *mod = nullptr;
 		bool loaded = false;
-		// OBS 33 moved its modules; older packages keep the old places.
-		for (const char *dir : {"/lib/obs-modules/core/", "/lib/obs-plugins/", "/lib/x86_64-linux-gnu/obs-plugins/"}) {
-			const std::string bin = prefix + dir + m + ".so";
+		for (const std::string &dir : {prefix + "/lib/obs-modules/core/", prefix + "/core/" + m + "/"}) {
+			const std::string bin = dir + m + EXT;
 			if (!loaded && os_file_exists(bin.c_str()))
 				loaded = obs_open_module(&mod, bin.c_str(), dataDir(prefix, m).c_str()) == MODULE_SUCCESS &&
 					 obs_init_module(mod);
@@ -323,7 +384,7 @@ int main(int argc, char **argv)
 	if (rounds < 0) { // just load the built plugin the way OBS does
 		obs_module_t *mod = nullptr;
 		CHECK(argc > 3 && obs_open_module(&mod, argv[3], "") == MODULE_SUCCESS && obs_init_module(mod), "plugin loads");
-		CHECK(obs_get_latest_input_type_id("timeline_program") != nullptr, "the Timeline source is there");
+		CHECK(obs_source_get_display_name("timeline_program") != nullptr, "the Timeline source is there");
 		obs_shutdown();
 		printf("bare OBS leaves %ld blocks\n", bnum_allocs() - leaksBefore);
 		return failures != 0;
@@ -333,14 +394,25 @@ int main(int argc, char **argv)
 	registerCam();
 	t0 = (int64_t)obs_get_video_frame_time();
 
-	obs_scene_t *a = camScene("At home", 0), *b = camScene("IRL phone", 1), *air = obs_scene_create("On Air");
-	obs_source_t *program = obs_source_create("timeline_program", "Timeline", nullptr, nullptr);
-	obs_scene_add(air, program);
-	obs_set_output_source(0, obs_scene_get_source(air));
+	obs_source_t *shared = mic("Shared mic", SHARED_MIC);
+	obs_scene_t *a = camScene("At home", HOME, shared), *b = camScene("IRL phone", PHONE, shared),
+		    *secret = camScene("Not recorded", SECRET);
+	obs_source_t *global = mic("Mic/Aux", GLOBAL_MIC);
+	obs_set_output_source(3, global);
+	// As the OBS window does: a private transition shows the scenes.
+	obs_source_t *live = obs_source_create_private("fade_transition", "Fade", nullptr);
+	obs_transition_set(live, obs_scene_get_source(a));
+	obs_set_output_source(0, live);
+	auto click = [&](obs_scene_t *s) {
+		obs_transition_start(live, OBS_TRANSITION_MODE_AUTO, 300, obs_scene_get_source(s));
+		return (int64_t)os_gettime_ns();
+	};
 
 	Engine &e = Engine::get();
-	const char *song = "/tmp/timeline-test-music.wav";
-	writeMusic(song);
+	const char *song = "timeline-test-music.wav";
+	const char *jingle = "timeline-test-sound.wav";
+	writeTone(song, MUSIC, 3); // loops seamlessly
+	writeTone(jingle, CLIP, 1);
 	CHECK(!e.setMusic("/nonexistent.mp3"), "a missing music file is refused");
 	std::string error;
 	EngineSettings es;
@@ -348,9 +420,6 @@ int main(int argc, char **argv)
 	es.encoder = "obs_x264";
 	es.bitrateKbps = 4000;
 	video_scale_info conv = {VIDEO_FORMAT_BGRA, W, H, VIDEO_RANGE_FULL, VIDEO_CS_SRGB};
-
-	printf("timeline scene is refused as a track\n");
-	CHECK(!e.start({obs_scene_get_source(a), obs_scene_get_source(air)}, es, error), "refused: %s", error.c_str());
 
 	for (int round = 1; round <= rounds; round++) {
 		printf("round %d\n", round);
@@ -370,25 +439,40 @@ int main(int argc, char **argv)
 		// Edits to time that is already recorded but not out yet.
 		CHECK(e.cutAt(c1, 1, "", 0), "cut to the phone, 3 s in the past");
 		CHECK(e.cutAt(onFrame(6 * SEC), 0, "fade_transition", 500 * MS), "fade back home");
+		const int64_t clip = c1 - 300 * MS;
+		CHECK(e.addClip(jingle, clip - SEC / 2) && e.clips().move(e.clips().list()[0].id, clip, e.lockedUntil()), "drop a sound, then drag it");
+		CHECK(!e.addClip(jingle, e.playhead()) && !e.addClip("/nonexistent.mp3", e.liveEdge()), "a sound too late or missing is refused");
 		CHECK(e.edl().moveCut(onFrame(6 * SEC), c2, e.lockedUntil()), "drag that fade 0.3 s later");
 		CHECK(!e.cutAt(e.playhead() + 100 * MS, 1, "", 0), "too close to going out is refused");
 		CHECK(!e.cutAt(e.liveEdge(), 7, "", 0), "a scene that doesn't exist is refused");
 		os_sleep_ms(3000);
 		CHECK(e.cutAt(c3, 1, "", 0) && e.cutAt(c4, 0, "", 0), "a block only 0.2 s long");
+		const int64_t c5 = click(b);
+		CHECK(e.takeMissedScene().empty(), "clicking the phone scene in OBS");
+		os_sleep_ms(1100);
+		click(secret);
+		CHECK(e.takeMissedScene() == "Not recorded", "clicking a scene that isn't recorded says so");
+		os_sleep_ms(1100);
+		const int64_t c6 = click(a);
 		os_sleep_ms((uint32_t)(es.delay / MS) + 2500);
+		const auto names = e.soundEverywhere();
+		CHECK(names.size() == 1 && names[0] == "Mic/Aux", "the global mic is listed");
 		for (auto &t : e.tracks())
 			printf("  %s holds %.1f MB for %.0f s\n", t.name.c_str(), t.bytes / 1e6, es.delay / 1e9);
 		obs_remove_raw_video_callback(onVideo, nullptr);
 		audio_output_disconnect(obs_get_audio(), 0, onAudio, nullptr);
-		checkRun(started, e.delay(), c1, c2, c3, c4);
+		checkRun(started, e.delay(), c1, c2, c3, c4, c5, c6, clip);
 		e.stop();
 		os_sleep_ms(300);
 	}
 
 	e.setMusic("");
 	obs_set_output_source(0, nullptr);
-	obs_source_release(program);
-	for (auto *s : {air, a, b}) {
+	obs_set_output_source(3, nullptr);
+	obs_transition_clear(live);
+	for (auto *s : {live, global, shared})
+		obs_source_release(s);
+	for (auto *s : {secret, a, b}) {
 		obs_source_remove(obs_scene_get_source(s)); // as OBS does on exit
 		obs_scene_release(s);
 	}

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <obs-module.h>
 #include <string>
@@ -20,6 +21,8 @@ struct TrackSettings {
 	std::string encoder; // empty = pick the best one available
 	int bitrateKbps = 12000;
 	int64_t delay = 0;
+	// Called on the audio thread each time OBS has the sound of this scene.
+	std::function<void(int id)> onAudioTick;
 };
 
 class Track {
@@ -38,14 +41,13 @@ public:
 	obs_source_t *scene() const { return scene_; }
 	// The delayed picture, as an OBS source transitions can use.
 	obs_source_t *delayed() const { return delayed_; }
-	const PcmRing &audio() const { return pcm_; }
+	PcmRing &audio() { return pcm_; }
 	// True if this track was recording at capture time t.
 	bool covers(int64_t t) const;
 	size_t bufferedBytes() const;
 
 	// Callbacks from OBS.
 	void onPacket(const encoder_packet *packet);
-	void onAudio(int64_t ts, const float *const *planes, size_t frames);
 	void advance();
 	void renderDelayed();
 
@@ -65,6 +67,7 @@ private:
 	void decodeLoop();
 	void receiveFrames();
 
+	friend struct Tap;
 	const int id_;
 	std::string name_;
 	TrackSettings settings_;

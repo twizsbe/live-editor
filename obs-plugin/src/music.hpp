@@ -1,4 +1,4 @@
-// Plays one music file in a loop, as 48 kHz-style float audio. It knows nothing
+// Plays one sound file, looped or once, as 48 kHz-style float audio. It knows nothing
 // about cuts, which is why a cut can never make it skip.
 #pragma once
 #include <cstdint>
@@ -15,11 +15,14 @@ namespace tl {
 
 class Music {
 public:
-	Music(std::string path, uint32_t rate);
+	Music(std::string path, uint32_t rate, bool loop);
 	~Music();
 	Music(const Music &) = delete;
 	Music &operator=(const Music &) = delete;
 	bool ok() const { return ok_; }
+	// Nothing left to play.
+	bool finished() const { return !ok_ && ready_[0].size() == readPos_; }
+	int64_t length() const { return length_; } // ns, as the file states it
 	// Adds the next `frames` samples to both channels of `out`.
 	void mixInto(float *const *out, size_t frames, float volume);
 
@@ -33,6 +36,8 @@ private:
 	AVFrame *frame_ = nullptr;
 	int stream_ = -1;
 	uint32_t rate_;
+	bool loop_;
+	int64_t length_ = 0;
 	bool ok_ = false;
 	bool gotAudio_ = false; // since the last rewind
 	std::vector<float> ready_[2];

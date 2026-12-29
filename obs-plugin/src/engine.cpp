@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include <cmath>
+#include <utility>
 #include <util/platform.h>
 #include <util/threading.h>
 
@@ -12,6 +13,10 @@ constexpr int64_t EDIT_MARGIN = 500 * MS;
 // A hard cut still blends the sound this long, so it doesn't click.
 constexpr int64_t DECLICK = 10 * MS;
 constexpr size_t MIX_FRAMES = 480;
+// OBS draws its output channels in order, each on top of the last. Channel 0
+// is the scene picked in OBS and 1 to 6 are its global audio devices; the last
+// one covers everything.
+constexpr uint32_t TOP_CHANNEL = MAX_CHANNELS - 1;
 
 Engine &Engine::get()
 {
@@ -27,6 +32,11 @@ int64_t Engine::liveEdge() const
 int64_t Engine::playhead() const
 {
 	return liveEdge() - settings_.delay;
+}
+
+int64_t Engine::untilOnAir() const
+{
+	return startedAt_ + settings_.delay - liveEdge();
 }
 
 int64_t Engine::lockedUntil() const
@@ -85,6 +95,7 @@ bool Engine::start(const std::vector<obs_source_t *> &scenes, EngineSettings set
 	ts.encoder = settings.encoder;
 	ts.bitrateKbps = settings.bitrateKbps;
 	ts.delay = settings.delay;
+	ts.onAudioTick = [this](int id) { audioTick(id); };
 	for (size_t i = 0; i < scenes.size(); i++) {
 		tracks.push_back(std::make_unique<Track>((int)i, scenes[i], ts));
 		if (!tracks.back()->start(error)) {
@@ -96,9 +107,28 @@ bool Engine::start(const std::vector<obs_source_t *> &scenes, EngineSettings set
 	{
 		std::lock_guard<std::mutex> l(tracksMutex_);
 		tracks_ = std::move(tracks);
+		live_ = std::make_unique<LiveSound>(TOP_CHANNEL);
 	}
 	quit_ = false;
+	startedAt_ = liveEdge();
 	running_ = true;
+	obs_source_t *program = obs_source_create_private("timeline_program", "Timeline", nullptr);
+	{
+		std::lock_guard<std::mutex> l(programMutex_);
+		program_ = program;
+	}
+	obs_set_output_source(TOP_CHANNEL, program);
+	signal_handler_connect(obs_get_signal_handler(), "channel_change", onChannelChange, this);
+	// The scene that is up in OBS right now counts as clicked.
+	obs_source_t *current = obs_get_output_source(0);
+	watch(current, true);
+	if (current && obs_source_get_type(current) == OBS_SOURCE_TYPE_TRANSITION) {
+		obs_source_t *scene = obs_transition_get_active_source(current);
+		addCutTo(scene);
+		obs_source_release(scene);
+	}
+	obs_source_release(current);
+	takeMissedScene();
 	mixer_ = std::thread([this] {
 		os_set_thread_name("timeline mixer");
 		mixLoop();
@@ -112,17 +142,27 @@ void Engine::stop()
 	if (!running_)
 		return;
 	running_ = false;
+	signal_handler_disconnect(obs_get_signal_handler(), "channel_change", onChannelChange, this);
+	obs_source_t *current = obs_get_output_source(0);
+	watch(current, false);
+	obs_source_release(current);
 	quit_ = true;
 	if (mixer_.joinable())
 		mixer_.join();
 	audio_output_disconnect(obs_get_audio(), 0, ignoreAudio, this);
-	dropTransition();
+	obs_set_output_source(TOP_CHANNEL, nullptr);
+	dropProgram();
 	std::vector<std::unique_ptr<Track>> tracks;
 	{
 		std::lock_guard<std::mutex> l(tracksMutex_);
 		tracks.swap(tracks_);
 	}
-	tracks.clear();
+	tracks.clear(); // waits for the audio thread, so live_ is free after this
+	{
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		live_.reset();
+	}
+	clips_.clear();
 	blog(LOG_INFO, "[timeline] stopped");
 }
 
@@ -138,6 +178,73 @@ bool Engine::cutAt(int64_t t, int track, const std::string &transition, int64_t 
 	c.transition = transition == "cut_transition" ? "" : transition;
 	c.duration = c.transition.empty() ? 0 : duration;
 	return edl_.addCut(t, c, lockedUntil());
+}
+
+void Engine::setClickTransition(const std::string &id, int64_t duration)
+{
+	std::lock_guard<std::mutex> l(clickMutex_);
+	clickTransition_ = id;
+	clickDuration_ = duration;
+}
+
+std::string Engine::takeMissedScene()
+{
+	std::lock_guard<std::mutex> l(clickMutex_);
+	return std::exchange(missedScene_, "");
+}
+
+// Picking a scene in OBS starts OBS's own transition on channel 0, hidden
+// behind the timeline. The same choice goes on the timeline as a cut at "now".
+void Engine::watch(obs_source_t *transition, bool on)
+{
+	if (!transition || obs_source_get_type(transition) != OBS_SOURCE_TYPE_TRANSITION)
+		return;
+	(on ? signal_handler_connect : signal_handler_disconnect)(obs_source_get_signal_handler(transition),
+								  "transition_start", onTransitionStart, this);
+}
+
+// OBS swaps the transition on channel 0 when another one is chosen.
+void Engine::onChannelChange(void *engine, calldata_t *cd)
+{
+	if (calldata_int(cd, "channel") != 0)
+		return;
+	auto *e = static_cast<Engine *>(engine);
+	e->watch(static_cast<obs_source_t *>(calldata_ptr(cd, "prev_source")), false);
+	e->watch(static_cast<obs_source_t *>(calldata_ptr(cd, "source")), true);
+}
+
+void Engine::onTransitionStart(void *engine, calldata_t *cd)
+{
+	auto *transition = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+	obs_source_t *scene = obs_transition_get_source(transition, OBS_TRANSITION_SOURCE_B);
+	static_cast<Engine *>(engine)->addCutTo(scene);
+	obs_source_release(scene);
+}
+
+void Engine::addCutTo(obs_source_t *scene)
+{
+	if (!scene)
+		return;
+	// By name: Studio Mode puts a copy of the scene on air.
+	const std::string name = obs_source_get_name(scene);
+	int track = -1;
+	{
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		for (auto &t : tracks_)
+			if (name == obs_source_get_name(t->scene()))
+				track = t->id();
+	}
+	std::string transition;
+	int64_t duration;
+	{
+		std::lock_guard<std::mutex> l(clickMutex_);
+		missedScene_ = track < 0 ? name : "";
+		transition = clickTransition_;
+		duration = clickDuration_;
+	}
+	const int64_t now = liveEdge();
+	if (track >= 0 && edl_.at(now).to != track)
+		cutAt(now, track, transition, duration);
 }
 
 // The edit list, minus tracks that have no recording for that moment.
@@ -156,6 +263,33 @@ Mix Engine::resolve(int64_t t) const
 
 // ---------------------------------------------------------------------------
 // Sound
+
+// Runs once per track; the last one comes after OBS has rendered them all.
+void Engine::audioTick(int track)
+{
+	std::vector<LiveSound::Scene> scenes;
+	LiveSound *live;
+	{
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		if (!running_ || tracks_.empty() || track != tracks_.back()->id())
+			return;
+		for (auto &t : tracks_)
+			scenes.push_back({t->scene(), &t->audio()});
+		live = live_.get();
+	}
+	live->collect(scenes, playhead() - 2 * SEC);
+}
+
+std::vector<std::string> Engine::soundEverywhere() const
+{
+	std::lock_guard<std::mutex> l(tracksMutex_);
+	return live_ ? live_->everywhereNames() : std::vector<std::string>();
+}
+
+bool Engine::addClip(const std::string &path, int64_t start)
+{
+	return running_ && clips_.add(path, start, audio_output_get_sample_rate(obs_get_audio()), lockedUntil());
+}
 
 void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
 {
@@ -183,7 +317,9 @@ void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
 			k->audio().mixInto(t, out, frames,
 					   [&](size_t i) { return g0 + (g1 - g0) * float(i) / float(frames); });
 		}
+		live_->everywhere().mixInto(t, out, frames, [](size_t) { return 1.0f; });
 	}
+	clips_.mixInto(t, out, frames, rate, musicVolume_);
 	std::lock_guard<std::mutex> l(musicMutex_);
 	if (music_)
 		music_->mixInto(out, frames, musicVolume_);
@@ -230,7 +366,7 @@ bool Engine::setMusic(const std::string &path)
 {
 	std::unique_ptr<Music> m;
 	if (!path.empty()) {
-		m = std::make_unique<Music>(path, audio_output_get_sample_rate(obs_get_audio()));
+		m = std::make_unique<Music>(path, audio_output_get_sample_rate(obs_get_audio()), true);
 		if (!m->ok())
 			return false;
 	}
@@ -242,38 +378,22 @@ bool Engine::setMusic(const std::string &path)
 // ---------------------------------------------------------------------------
 // Picture
 
-void Engine::attachProgram(obs_source_t *program)
+void Engine::dropProgram()
 {
-	std::lock_guard<std::mutex> l(programMutex_);
-	if (!program_)
-		program_ = program;
-}
-
-void Engine::detachProgram(obs_source_t *program)
-{
+	obs_source_t *program;
 	{
 		std::lock_guard<std::mutex> l(programMutex_);
-		if (program_ != program)
-			return;
-	}
-	dropTransition(true);
-	std::lock_guard<std::mutex> l(programMutex_);
-	program_ = nullptr;
-}
-
-// A source that is being destroyed must not be touched as a parent any more.
-void Engine::dropTransition(bool programGoing)
-{
-	std::lock_guard<std::mutex> l(programMutex_);
-	if (transition_) {
-		if (program_ && !programGoing)
+		if (transition_) {
 			obs_source_remove_active_child(program_, transition_);
-		obs_transition_clear(transition_);
-		obs_source_release(transition_);
+			obs_transition_clear(transition_);
+			obs_source_release(transition_);
+		}
+		transition_ = nullptr;
+		transitionId_.clear();
+		shownTrack_ = -1;
+		program = std::exchange(program_, nullptr);
 	}
-	transition_ = nullptr;
-	transitionId_.clear();
-	shownTrack_ = -1;
+	obs_source_release(program);
 }
 
 // programMutex_ held.
@@ -333,6 +453,14 @@ void Engine::tickProgram()
 
 void Engine::renderProgram()
 {
+	// Black behind it all: OBS's live scene is drawn underneath.
+	obs_video_info ovi;
+	if (obs_get_video_info(&ovi)) {
+		gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+		gs_effect_set_color(gs_effect_get_param_by_name(solid, "color"), 0xFF000000);
+		while (gs_effect_loop(solid, "Solid"))
+			gs_draw_sprite(nullptr, 0, ovi.base_width, ovi.base_height);
+	}
 	obs_source_t *t;
 	{
 		std::lock_guard<std::mutex> l(programMutex_);
@@ -351,13 +479,14 @@ void Engine::enumProgram(obs_source_enum_proc_t cb, void *param)
 		t = obs_source_get_ref(transition_);
 		p = program_;
 	}
-	if (t)
+	if (t && p)
 		cb(p, t, param);
 	obs_source_release(t);
 }
 
 // ---------------------------------------------------------------------------
-// The "Timeline" source people add to their On Air scene.
+// The "Timeline" source: what goes out. The engine puts it on top itself, so
+// it is hidden from OBS's list of sources to add.
 
 void registerProgramType()
 {
@@ -365,14 +494,10 @@ void registerProgramType()
 	i.id = "timeline_program";
 	i.type = OBS_SOURCE_TYPE_INPUT;
 	i.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_SRGB |
-			 OBS_SOURCE_DO_NOT_DUPLICATE;
-	i.icon_type = OBS_ICON_TYPE_SLIDESHOW;
+			 OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_CAP_DISABLED;
 	i.get_name = [](void *) { return obs_module_text("Timeline"); };
-	i.create = [](obs_data_t *, obs_source_t *s) -> void * {
-		Engine::get().attachProgram(s);
-		return s;
-	};
-	i.destroy = [](void *d) { Engine::get().detachProgram(static_cast<obs_source_t *>(d)); };
+	i.create = [](obs_data_t *, obs_source_t *s) -> void * { return s; };
+	i.destroy = [](void *) {};
 	i.get_width = [](void *) -> uint32_t {
 		obs_video_info ovi;
 		return obs_get_video_info(&ovi) ? ovi.base_width : 0;

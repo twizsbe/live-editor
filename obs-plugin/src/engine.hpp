@@ -1,7 +1,9 @@
 // Ties it together: records the chosen scenes, and plays the edited result
-// `delay` later through the "Timeline" source.
+// `delay` later over everything else OBS shows, so nothing live gets out.
 #pragma once
+#include "clips.hpp"
 #include "edl.hpp"
+#include "live-sound.hpp"
 #include "music.hpp"
 #include "track.hpp"
 #include <functional>
@@ -36,19 +38,26 @@ public:
 	int64_t delay() const { return settings_.delay; }
 	int64_t liveEdge() const;    // capture time of what happens now
 	int64_t playhead() const;    // capture time of what goes out now
+	int64_t untilOnAir() const;  // time until the first recorded picture goes out
 	int64_t lockedUntil() const; // edits must come after this
 	std::vector<TrackInfo> tracks() const;
 
 	Edl &edl() { return edl_; }
 	// "From this moment on, show this track."
 	bool cutAt(int64_t t, int track, const std::string &transition, int64_t duration);
+	// How clicking a scene in OBS switches to it on the timeline.
+	void setClickTransition(const std::string &id, int64_t duration);
+	// Name of a scene that was clicked but isn't recorded; empty if none.
+	std::string takeMissedScene();
 
-	bool setMusic(const std::string &path); // empty path = no music
+	bool setMusic(const std::string &path); // loops under everything; empty path = none
+	ClipRow &clips() { return clips_; }
+	bool addClip(const std::string &path, int64_t start);
+	// Sources outside the scenes (mic, desktop) that are delayed as well.
+	std::vector<std::string> soundEverywhere() const;
 	void setMusicVolume(float v) { musicVolume_ = v; }
 
 	// Called by the Timeline source.
-	void attachProgram(obs_source_t *program);
-	void detachProgram(obs_source_t *program);
 	void tickProgram();
 	void renderProgram();
 	void enumProgram(obs_source_enum_proc_t cb, void *param);
@@ -59,14 +68,21 @@ private:
 	void mixLoop();
 	void mixBlock(int64_t ts, float *const *out, size_t frames);
 	void replaceTransition(const std::string &id);
-	void dropTransition(bool programGoing = false);
+	void dropProgram();
+	void audioTick(int track);
+	void addCutTo(obs_source_t *scene);
+	void watch(obs_source_t *transition, bool on);
+	static void onChannelChange(void *engine, calldata_t *cd);
+	static void onTransitionStart(void *engine, calldata_t *cd);
 
 	EngineSettings settings_;
 	Edl edl_;
 	std::atomic<bool> running_{false};
+	int64_t startedAt_ = 0;
 
 	mutable std::mutex tracksMutex_;
 	std::vector<std::unique_ptr<Track>> tracks_;
+	std::unique_ptr<LiveSound> live_;
 
 	std::mutex programMutex_;
 	obs_source_t *program_ = nullptr;
@@ -76,7 +92,12 @@ private:
 
 	std::mutex musicMutex_;
 	std::unique_ptr<Music> music_;
+	ClipRow clips_;
 	std::atomic<float> musicVolume_{0.5f};
+
+	std::mutex clickMutex_;
+	std::string clickTransition_, missedScene_;
+	int64_t clickDuration_ = 0;
 
 	std::thread mixer_;
 	std::atomic<bool> quit_{false};

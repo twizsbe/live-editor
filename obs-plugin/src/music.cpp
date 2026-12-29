@@ -9,7 +9,7 @@ extern "C" {
 
 namespace tl {
 
-Music::Music(std::string path, uint32_t rate) : rate_(rate)
+Music::Music(std::string path, uint32_t rate, bool loop) : rate_(rate), loop_(loop)
 {
 	if (avformat_open_input(&format_, path.c_str(), nullptr, nullptr) < 0)
 		return;
@@ -29,6 +29,8 @@ Music::Music(std::string path, uint32_t rate) : rate_(rate)
 				codec_->sample_fmt, codec_->sample_rate, 0, nullptr) < 0 ||
 	    swr_init(swr_) < 0)
 		return;
+	if (format_->duration > 0)
+		length_ = format_->duration * (1000000000 / AV_TIME_BASE);
 	packet_ = av_packet_alloc();
 	frame_ = av_frame_alloc();
 	ok_ = true;
@@ -66,7 +68,7 @@ bool Music::decodeMore()
 		if (got == AVERROR_EOF) {
 			// End of the song: back to the start. A file with no
 			// playable audio would loop for ever, so give up on it.
-			if (!gotAudio_ || av_seek_frame(format_, stream_, 0, AVSEEK_FLAG_BACKWARD) < 0)
+			if (!loop_ || !gotAudio_ || av_seek_frame(format_, stream_, 0, AVSEEK_FLAG_BACKWARD) < 0)
 				return false;
 			gotAudio_ = false;
 			avcodec_flush_buffers(codec_);

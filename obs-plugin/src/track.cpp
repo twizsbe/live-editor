@@ -1,4 +1,5 @@
 #include "track.hpp"
+#include <cstring>
 #include "edl.hpp"
 #include <util/platform.h>
 #include <util/threading.h>
@@ -17,28 +18,23 @@ constexpr size_t MAX_PICTURES = 16;
 
 // ---------------------------------------------------------------------------
 // "Tap": a private source wrapped around the scene. OBS renders it into its
-// own video feed, and it copies the scene's sound on the way past.
+// own video feed. Its sound is collected by the engine (see desk.hpp).
 
 struct Tap {
 	obs_source_t *self = nullptr;
 	obs_source_t *scene = nullptr;
 	Track *track = nullptr;
+	void audioTick() const
+	{
+		if (track)
+			track->settings_.onAudioTick(track->id_);
+	}
 };
 
-static bool tapAudio(void *data, uint64_t *tsOut, obs_source_audio_mix *, uint32_t, size_t channels, size_t)
+static bool tapAudio(void *data, uint64_t *, obs_source_audio_mix *, uint32_t, size_t, size_t)
 {
-	auto *tap = static_cast<Tap *>(data);
-	if (!tap->scene || !tap->track || obs_source_audio_pending(tap->scene))
-		return false;
-	const uint64_t ts = obs_source_get_audio_timestamp(tap->scene);
-	if (!ts)
-		return false;
-	obs_source_audio_mix mix;
-	obs_source_get_audio_mix(tap->scene, &mix);
-	const float *planes[2] = {mix.output[0].data[0], channels > 1 ? mix.output[0].data[1] : mix.output[0].data[0]};
-	tap->track->onAudio((int64_t)ts, planes, AUDIO_OUTPUT_FRAMES);
-	*tsOut = ts;
-	return true;
+	static_cast<Tap *>(data)->audioTick();
+	return false; // no sound of its own
 }
 
 static obs_source_info makeTapInfo()
@@ -193,20 +189,6 @@ Track::~Track()
 	obs_source_release(scene_);
 }
 
-// Recording a scene that shows the timeline would record our own output.
-static bool showsTimeline(obs_source_t *scene)
-{
-	bool found = false;
-	obs_source_enum_full_tree(
-		scene,
-		[](obs_source_t *, obs_source_t *child, void *param) {
-			if (strcmp(obs_source_get_unversioned_id(child), "timeline_program") == 0)
-				*static_cast<bool *>(param) = true;
-		},
-		&found);
-	return found;
-}
-
 bool Track::start(std::string &error)
 {
 	obs_video_info ovi;
@@ -215,11 +197,6 @@ bool Track::start(std::string &error)
 		return false;
 	}
 	frameInterval_ = (int64_t)(1000000000ull * ovi.fps_den / ovi.fps_num);
-
-	if (showsTimeline(scene_)) {
-		error = "\"" + name_ + "\" shows the timeline itself, so it can't be one of its scenes";
-		return false;
-	}
 
 	const std::string label = "timeline: " + name_;
 	tap_ = obs_source_create_private("timeline_tap", label.c_str(), nullptr);
@@ -339,12 +316,6 @@ size_t Track::bufferedBytes() const
 	size_t n = pcm_.bytes();
 	std::lock_guard<std::mutex> l(mutex_);
 	return n + packetBytes_;
-}
-
-void Track::onAudio(int64_t ts, const float *const *planes, size_t frames)
-{
-	pcm_.push(ts, planes, frames);
-	pcm_.dropBefore((int64_t)os_gettime_ns() - settings_.delay - 2 * SEC);
 }
 
 void Track::onPacket(const encoder_packet *p)
