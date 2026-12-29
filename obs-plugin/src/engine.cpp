@@ -391,7 +391,8 @@ void Engine::dropProgram()
 		}
 		transition_ = nullptr;
 		transitionId_.clear();
-		shownTrack_ = -1;
+			shownTrack_ = -1;
+		fading_ = false;
 		program = std::exchange(program_, nullptr);
 	}
 	obs_source_release(program);
@@ -445,11 +446,28 @@ void Engine::tickProgram()
 		if (first || left < 20 * MS)
 			obs_transition_set(transition_, to->delayed());
 		else
-			obs_transition_start(transition_, OBS_TRANSITION_MODE_AUTO, (uint32_t)(left / MS),
-					     to->delayed());
+			obs_transition_start(transition_, OBS_TRANSITION_MODE_MANUAL, 0, to->delayed());
+		fading_ = !first && left >= 20 * MS;
 		shownTrack_ = m.to;
 	}
+	// The timeline drives the fade itself. Left to OBS, it would run on the
+	// wall clock and drift from the pictures whenever the PC is busy.
+	if (fading_ && m.mix >= 1.0) {
+		obs_transition_set(transition_, to->delayed());
+		fading_ = false;
+	}
+	setFade(m);
 	edl_.prune(t);
+}
+
+// programMutex_ held. 0 would tell OBS to call the transition off.
+void Engine::setFade(const Mix &m)
+{
+	if (!fading_)
+		return;
+	// `m` was looked up half a picture early; a finished fade has no more to do.
+	const double early = m.mix < 1.0 && m.duration > 0 ? 0.5 * (double)settings_.frame / (double)m.duration : 0.0;
+	obs_transition_set_manual_time(transition_, (float)std::clamp(m.mix - early, 0.001, 1.0));
 }
 
 void Engine::renderProgram()
@@ -470,6 +488,14 @@ void Engine::renderProgram()
 	if (t)
 		obs_source_video_render(t);
 	obs_source_release(t);
+
+	// OBS may tick the transition before tickProgram() runs, so have the
+	// next picture's value ready for it.
+	const int64_t next = (int64_t)obs_get_video_frame_time() - settings_.delay + settings_.frame * 3 / 2;
+	std::lock_guard<std::mutex> p(programMutex_);
+	std::lock_guard<std::mutex> l(tracksMutex_);
+	if (running_ && fading_)
+		setFade(resolve(next));
 }
 
 void Engine::enumProgram(obs_source_enum_proc_t cb, void *param)

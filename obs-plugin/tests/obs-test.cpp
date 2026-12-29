@@ -264,7 +264,7 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	CHECK(wrongDelay <= 2 * lagged, "every picture is exactly %.2f s late (%zu wrong)", delay / 1e9, wrongDelay);
 	CHECK(jumps <= 4 * lagged, "no other picture dropped or repeated (%zu)", jumps);
 	CHECK(wrongScene == 0, "every cut lands on its exact picture (%zu wrong)", wrongScene);
-	// OBS eases its fade in and out, so only the middle has a known value.
+	// OBS fades in gamma space, so only the middle has a simple value.
 	CHECK(fadeFrames >= 13 && !fadeRises && std::fabs(midFade - 0.5) < 0.05 && lastFade < 0.05,
 	      "the fade is smooth over %zu pictures and half way at the cut (%.2f)", fadeFrames, midFade);
 

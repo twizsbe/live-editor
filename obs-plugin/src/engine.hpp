@@ -68,6 +68,7 @@ private:
 	void mixLoop();
 	void mixBlock(int64_t ts, float *const *out, size_t frames);
 	void replaceTransition(const std::string &id);
+	void setFade(const Mix &m);
 	void dropProgram();
 	void audioTick(int track);
 	void addCutTo(obs_source_t *scene);
@@ -89,6 +90,7 @@ private:
 	obs_source_t *transition_ = nullptr;
 	std::string transitionId_;
 	int shownTrack_ = -1;
+	bool fading_ = false;
 
 	std::mutex musicMutex_;
 	std::unique_ptr<Music> music_;
