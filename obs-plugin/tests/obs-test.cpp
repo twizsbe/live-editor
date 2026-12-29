@@ -1,0 +1,400 @@
+// Runs the timeline inside real, headless OBS and measures what comes out.
+//
+// Two test scenes draw a number that says exactly when each picture was made,
+// and beep on every whole second. Reading the numbers and beeps back from the
+// finished output shows the true delay of picture and sound, dropped or
+// repeated pictures, which scene is on air, and whether the music ever skips.
+//
+// Usage: obs-test <obs install prefix> [rounds] [delay in seconds]
+//        obs-test <obs install prefix> -1 <obs-timeline.so>   only check that it loads
+#include "engine.hpp"
+#include <X11/Xlib.h>
+#include <cmath>
+#include <complex>
+#include <cstdio>
+#include <obs-nix-platform.h>
+#include <util/bmem.h>
+#include <util/platform.h>
+
+using namespace tl;
+
+constexpr int W = 640, H = 360, FPS = 30, RATE = 48000, BITS = 20;
+constexpr int64_t FRAME = SEC / FPS;
+constexpr double TONE[2] = {1000, 2000}, MUSIC = 5000;
+static int64_t t0;
+static int failures = 0;
+
+#define CHECK(x, ...) \
+	do { \
+		const bool passed = (x); \
+		printf(passed ? "  ok    " : "  FAIL  "); \
+		printf(__VA_ARGS__); \
+		printf("\n"); \
+		failures += !passed; \
+	} while (0)
+
+// --- test camera ------------------------------------------------------------
+
+struct Cam {
+	obs_source_t *self;
+	int which;
+	std::atomic<bool> quit{false};
+	std::thread sound;
+};
+
+static void drawRect(uint32_t color, int x, int y, int w, int h)
+{
+	gs_effect_t *e = obs_get_base_effect(OBS_EFFECT_SOLID);
+	gs_effect_set_color(gs_effect_get_param_by_name(e, "color"), color);
+	gs_matrix_push();
+	gs_matrix_translate3f((float)x, (float)y, 0);
+	while (gs_effect_loop(e, "Solid"))
+		gs_draw_sprite(nullptr, 0, w, h);
+	gs_matrix_pop();
+}
+
+static void registerCam()
+{
+	static obs_source_info i = {};
+	i.id = "test_cam";
+	i.type = OBS_SOURCE_TYPE_INPUT;
+	i.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW;
+	i.get_name = [](void *) { return "Test camera"; };
+	i.create = [](obs_data_t *s, obs_source_t *self) -> void * {
+		auto *c = new Cam;
+		c->self = self;
+		c->which = (int)obs_data_get_int(s, "which");
+		c->sound = std::thread([c] {
+			int64_t n = 0;
+			std::vector<float> buf(480);
+			while (!c->quit) {
+				const int64_t ts = t0 + n * SEC / RATE;
+				if (ts > (int64_t)os_gettime_ns()) {
+					os_sleep_ms(2);
+					continue;
+				}
+				for (int k = 0; k < 480; k++, n++)
+					buf[k] = n % RATE < RATE / 10 ? 0.25f * (float)sin(2 * M_PI * TONE[c->which] * (n % RATE) / RATE) : 0.f;
+				obs_source_audio a = {};
+				a.data[0] = a.data[1] = (const uint8_t *)buf.data();
+				a.frames = 480;
+				a.speakers = SPEAKERS_STEREO;
+				a.format = AUDIO_FORMAT_FLOAT_PLANAR;
+				a.samples_per_sec = RATE;
+				a.timestamp = (uint64_t)ts;
+				obs_source_output_audio(c->self, &a);
+			}
+		});
+		return c;
+	};
+	i.destroy = [](void *d) {
+		auto *c = static_cast<Cam *>(d);
+		c->quit = true;
+		c->sound.join();
+		delete c;
+	};
+	i.get_width = [](void *) -> uint32_t { return W; };
+	i.get_height = [](void *) -> uint32_t { return H; };
+	i.video_render = [](void *d, gs_effect_t *) {
+		auto *c = static_cast<Cam *>(d);
+		const int64_t n = ((int64_t)obs_get_video_frame_time() - t0 + FRAME / 2) / FRAME;
+		drawRect(c->which ? 0xFF0000FF : 0xFFFF0000, 0, 0, W, H); // red or blue
+		for (int b = 0; b < BITS; b++)
+			drawRect((n >> b) & 1 ? 0xFFFFFFFF : 0xFF000000, b * 32, 0, 32, 64);
+	};
+	obs_register_source(&i);
+}
+
+static obs_scene_t *camScene(const char *name, int which)
+{
+	obs_data_t *s = obs_data_create();
+	obs_data_set_int(s, "which", which);
+	obs_source_t *cam = obs_source_create("test_cam", (std::string(name) + " cam").c_str(), s, nullptr);
+	obs_scene_t *scene = obs_scene_create(name);
+	obs_scene_add(scene, cam);
+	obs_source_release(cam);
+	obs_data_release(s);
+	return scene;
+}
+
+// --- recording the output ---------------------------------------------------
+
+struct Shot {
+	int64_t ts, number;
+	double blue; // 0 = scene A (red), 1 = scene B (blue), -1 = nothing on screen
+};
+static std::vector<Shot> shots;
+static std::vector<float> sound;
+static int64_t soundStart = 0;
+static std::mutex soundMutex;
+
+static void onVideo(void *, video_data *f)
+{
+	auto px = [&](int x, int y) { return f->data[0] + y * f->linesize[0] + x * 4; };
+	Shot s{(int64_t)f->timestamp, 0, -1};
+	for (int b = 0; b < BITS; b++)
+		if (px(b * 32 + 16, 32)[1] > 128)
+			s.number |= 1ll << b;
+	const uint8_t *c = px(W / 2, H / 2);
+	if (c[0] + c[2] > 100) {
+		// Fades blend light, not pixel values, so undo the gamma.
+		const double b = pow(c[0] / 255., 2.2), r = pow(c[2] / 255., 2.2);
+		s.blue = b / (b + r);
+	}
+	shots.push_back(s);
+}
+
+static void onAudio(void *, size_t, audio_data *a)
+{
+	std::lock_guard<std::mutex> l(soundMutex);
+	if (sound.empty())
+		soundStart = (int64_t)a->timestamp;
+	const float *p = (const float *)a->data[0];
+	sound.insert(sound.end(), p, p + a->frames);
+}
+
+static std::complex<double> tone(size_t at, double hz, size_t n = 480)
+{
+	std::complex<double> sum = 0;
+	for (size_t i = 0; i < n; i++)
+		sum += (double)sound[at + i] * std::polar(1.0, -2 * M_PI * hz * (double)((at + i) % RATE) / RATE);
+	return sum * 2.0 / (double)n;
+}
+
+static void writeMusic(const char *path) // a 3 s tone that loops seamlessly
+{
+	const uint32_t frames = RATE * 3, bytes = frames * 4;
+	FILE *f = fopen(path, "wb");
+	auto u32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
+	auto u16 = [&](uint16_t v) { fwrite(&v, 2, 1, f); };
+	fwrite("RIFF", 4, 1, f), u32(36 + bytes), fwrite("WAVEfmt ", 8, 1, f), u32(16), u16(1), u16(2), u32(RATE),
+		u32(RATE * 4), u16(4), u16(16), fwrite("data", 4, 1, f), u32(bytes);
+	for (uint32_t i = 0; i < frames; i++) {
+		const int16_t v = (int16_t)lrint(8000 * sin(2 * M_PI * MUSIC * i / RATE));
+		u16((uint16_t)v), u16((uint16_t)v);
+	}
+	fclose(f);
+}
+
+// --- the tests --------------------------------------------------------------
+
+static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int64_t c3, int64_t c4)
+{
+	const int64_t half = 250 * MS;
+	size_t early = 0, judged = 0, wrongDelay = 0, jumps = 0, wrongScene = 0, fadeFrames = 0;
+	double lastFade = 1.1, midFade = -1;
+	bool fadeRises = false;
+	const Shot *prev = nullptr;
+	for (auto &s : shots) {
+		if (s.ts < started + delay - FRAME) {
+			early += s.blue >= 0;
+			continue;
+		}
+		if (s.ts < started + delay + SEC)
+			continue; // the first second fills up from the first keyframe
+		judged++;
+		const int64_t content = s.ts - delay;
+		wrongDelay += std::llabs(t0 + s.number * FRAME - content) > FRAME / 2 + MS;
+		if (prev)
+			jumps += s.number - prev->number != (s.ts - prev->ts + FRAME / 2) / FRAME;
+		prev = &s;
+		if (content > c2 - half && content < c2 + half) {
+			fadeFrames++;
+			fadeRises = fadeRises || s.blue > lastFade + 0.01;
+			lastFade = s.blue;
+			if (std::llabs(content - c2) <= FRAME / 2)
+				midFade = s.blue;
+			continue;
+		}
+		if (std::llabs(content - (c2 - half)) < 2 * FRAME || std::llabs(content - (c2 + half)) < 2 * FRAME)
+			continue;
+		const bool b = (content >= c1 - MS && content < c2) || (content >= c3 - MS && content < c4 - MS);
+		wrongScene += b ? s.blue < 0.9 : s.blue > 0.1 || s.blue < 0;
+	}
+	CHECK(early == 0, "nothing shows before the delay has passed (%zu early pictures)", early);
+	CHECK(judged > 250, "%zu pictures checked", judged);
+	CHECK(wrongDelay == 0, "every picture is exactly %.2f s late (%zu wrong)", delay / 1e9, wrongDelay);
+	CHECK(jumps == 0, "no picture dropped or repeated (%zu)", jumps);
+	CHECK(wrongScene == 0, "every cut lands on its exact picture (%zu wrong)", wrongScene);
+	// OBS eases its fade in and out, so only the middle has a known value.
+	CHECK(fadeFrames >= 13 && !fadeRises && std::fabs(midFade - 0.5) < 0.05 && lastFade < 0.05,
+	      "the fade is smooth over %zu pictures and half way at the cut (%.2f)", fadeFrames, midFade);
+
+	std::lock_guard<std::mutex> l(soundMutex);
+	auto sampleAt = [&](int64_t ts) { return (int64_t)llrint((double)(ts - soundStart) * RATE / 1e9); };
+	// Voices: the beep of the scene on air, at the right moment.
+	double leak = 0, worstOnset = 0;
+	int beeps = 0, wrongBeep = 0;
+	for (int64_t i = 0; i + 480 < std::min<int64_t>(sampleAt(started + delay - 100 * MS), (int64_t)sound.size()); i += 480)
+		leak = std::max({leak, std::abs(tone(i, TONE[0])), std::abs(tone(i, TONE[1]))});
+	for (int64_t sec = (started - t0) / SEC + 2;; sec++) {
+		const int64_t content = t0 + sec * SEC, at = sampleAt(content + delay);
+		if (at + RATE / 5 > (int64_t)sound.size())
+			break;
+		if (std::llabs(content - c2) < 2 * half || std::llabs(content - c3) < SEC / 5 || std::llabs(content - c4) < SEC / 5 ||
+		    std::llabs(content - c1) < SEC / 5)
+			continue;
+		const bool b = (content >= c1 && content < c2) || (content >= c3 && content < c4);
+		beeps++;
+		wrongBeep += std::abs(tone(at + 1000, TONE[b])) < 0.2 || std::abs(tone(at + 1000, TONE[!b])) > 0.02;
+		// Onset: slide a 1 ms window until the beep appears.
+		int64_t on = at - 2400;
+		while (on < at + 2400 && std::abs(tone(on, TONE[b], 48)) < 0.12)
+			on++;
+		worstOnset = std::max(worstOnset, std::fabs((double)(on + 24 - at)) / 48.0);
+	}
+	CHECK(leak < 0.005, "no sound leaks out ahead of the delay (peak %.4f)", leak);
+	CHECK(beeps >= 5 && wrongBeep == 0, "sound follows the cuts (%d beeps, %d wrong)", beeps, wrongBeep);
+	CHECK(worstOnset < 5, "sound is within 5 ms of the exact delay (worst %.1f ms)", worstOnset);
+
+	// Music: one steady tone. A skip or repeat of a single sample would turn
+	// its phase by 37 degrees.
+	double worstPhase = 0, lo = 9, hi = 0;
+	const size_t from = (size_t)std::max<int64_t>(sampleAt(started + SEC), 0);
+	const auto ref = tone(from, MUSIC);
+	for (size_t i = from; i + 480 < sound.size() - RATE / 5; i += 480) {
+		const auto m = tone(i, MUSIC);
+		worstPhase = std::max(worstPhase, std::fabs(std::arg(m / ref)) * 180 / M_PI);
+		lo = std::min(lo, std::abs(m));
+		hi = std::max(hi, std::abs(m));
+	}
+	CHECK(worstPhase < 5, "music never skips a sample across cuts and loops (phase moved %.2f deg)", worstPhase);
+	CHECK(hi - lo < 0.01, "music volume is steady (%.3f to %.3f)", lo, hi);
+}
+
+static std::string dataDir(const std::string &prefix, const char *module)
+{
+	for (const char *dir : {"/share/obs/obs-modules/core/", "/share/obs/obs-plugins/"})
+		if (os_file_exists((prefix + dir + module).c_str()))
+			return prefix + dir + module;
+	return "";
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, nullptr, _IOLBF, 0);
+	const std::string prefix = argc > 1 ? argv[1] : "/usr";
+	const int rounds = argc > 2 ? atoi(argv[2]) : 2;
+	const long leaksBefore = bnum_allocs();
+	base_set_log_handler(
+		[](int level, const char *fmt, va_list args, void *) {
+			char b[2048];
+			vsnprintf(b, sizeof b, fmt, args);
+			if (level <= LOG_WARNING || strstr(b, "[timeline]"))
+				printf("  obs: %s\n", b);
+		},
+		nullptr);
+	obs_set_nix_platform(OBS_NIX_PLATFORM_X11_EGL);
+	obs_set_nix_platform_display(XOpenDisplay(nullptr));
+	if (!obs_startup("en-US", nullptr, nullptr))
+		return 2;
+	obs_add_data_path((prefix + "/share/obs/libobs/").c_str());
+	obs_video_info ovi = {};
+	ovi.graphics_module = "libobs-opengl";
+	ovi.fps_num = FPS;
+	ovi.fps_den = 1;
+	ovi.base_width = ovi.output_width = W;
+	ovi.base_height = ovi.output_height = H;
+	ovi.output_format = VIDEO_FORMAT_NV12;
+	ovi.colorspace = VIDEO_CS_709;
+	ovi.range = VIDEO_RANGE_PARTIAL;
+	ovi.gpu_conversion = true;
+	ovi.scale_type = OBS_SCALE_BICUBIC;
+	obs_audio_info oai = {RATE, SPEAKERS_STEREO};
+	if (obs_reset_video(&ovi) != OBS_VIDEO_SUCCESS || !obs_reset_audio(&oai)) {
+		printf("OBS could not start video or audio\n");
+		return 2;
+	}
+	for (const char *m : {"obs-transitions", "obs-x264"}) {
+		obs_module_t *mod = nullptr;
+		bool loaded = false;
+		// OBS 33 moved its modules; older packages keep the old places.
+		for (const char *dir : {"/lib/obs-modules/core/", "/lib/obs-plugins/", "/lib/x86_64-linux-gnu/obs-plugins/"}) {
+			const std::string bin = prefix + dir + m + ".so";
+			if (!loaded && os_file_exists(bin.c_str()))
+				loaded = obs_open_module(&mod, bin.c_str(), dataDir(prefix, m).c_str()) == MODULE_SUCCESS &&
+					 obs_init_module(mod);
+		}
+		if (!loaded) {
+			printf("could not load %s\n", m);
+			return 2;
+		}
+	}
+	if (rounds < 0) { // just load the built plugin the way OBS does
+		obs_module_t *mod = nullptr;
+		CHECK(argc > 3 && obs_open_module(&mod, argv[3], "") == MODULE_SUCCESS && obs_init_module(mod), "plugin loads");
+		CHECK(obs_get_latest_input_type_id("timeline_program") != nullptr, "the Timeline source is there");
+		obs_shutdown();
+		printf("bare OBS leaves %ld blocks\n", bnum_allocs() - leaksBefore);
+		return failures != 0;
+	}
+	registerTrackTypes();
+	registerProgramType();
+	registerCam();
+	t0 = (int64_t)obs_get_video_frame_time();
+
+	obs_scene_t *a = camScene("At home", 0), *b = camScene("IRL phone", 1), *air = obs_scene_create("On Air");
+	obs_source_t *program = obs_source_create("timeline_program", "Timeline", nullptr, nullptr);
+	obs_scene_add(air, program);
+	obs_set_output_source(0, obs_scene_get_source(air));
+
+	Engine &e = Engine::get();
+	const char *song = "/tmp/timeline-test-music.wav";
+	writeMusic(song);
+	CHECK(!e.setMusic("/nonexistent.mp3"), "a missing music file is refused");
+	std::string error;
+	EngineSettings es;
+	es.delay = (argc > 3 ? atoi(argv[3]) : 5) * SEC;
+	es.encoder = "obs_x264";
+	es.bitrateKbps = 4000;
+	video_scale_info conv = {VIDEO_FORMAT_BGRA, W, H, VIDEO_RANGE_FULL, VIDEO_CS_SRGB};
+
+	printf("timeline scene is refused as a track\n");
+	CHECK(!e.start({obs_scene_get_source(a), obs_scene_get_source(air)}, es, error), "refused: %s", error.c_str());
+
+	for (int round = 1; round <= rounds; round++) {
+		printf("round %d\n", round);
+		shots.clear();
+		sound.clear();
+		obs_add_raw_video_callback(&conv, onVideo, nullptr);
+		audio_output_connect(obs_get_audio(), 0, nullptr, onAudio, nullptr);
+		CHECK(e.setMusic(song), "music loads");
+		const bool ok = e.start({obs_scene_get_source(a), obs_scene_get_source(b)}, es, error);
+		CHECK(ok, "starts%s", ok ? "" : error.c_str());
+		if (!ok)
+			break;
+		const int64_t started = (int64_t)os_gettime_ns();
+		auto onFrame = [&](int64_t after) { return t0 + (started + after - t0) / FRAME * FRAME; };
+		const int64_t c1 = onFrame(4 * SEC), c2 = onFrame(6300 * MS), c3 = onFrame(9 * SEC), c4 = onFrame(9200 * MS);
+		os_sleep_ms(7000);
+		// Edits to time that is already recorded but not out yet.
+		CHECK(e.cutAt(c1, 1, "", 0), "cut to the phone, 3 s in the past");
+		CHECK(e.cutAt(onFrame(6 * SEC), 0, "fade_transition", 500 * MS), "fade back home");
+		CHECK(e.edl().moveCut(onFrame(6 * SEC), c2, e.lockedUntil()), "drag that fade 0.3 s later");
+		CHECK(!e.cutAt(e.playhead() + 100 * MS, 1, "", 0), "too close to going out is refused");
+		CHECK(!e.cutAt(e.liveEdge(), 7, "", 0), "a scene that doesn't exist is refused");
+		os_sleep_ms(3000);
+		CHECK(e.cutAt(c3, 1, "", 0) && e.cutAt(c4, 0, "", 0), "a block only 0.2 s long");
+		os_sleep_ms((uint32_t)(es.delay / MS) + 2500);
+		for (auto &t : e.tracks())
+			printf("  %s holds %.1f MB for %.0f s\n", t.name.c_str(), t.bytes / 1e6, es.delay / 1e9);
+		obs_remove_raw_video_callback(onVideo, nullptr);
+		audio_output_disconnect(obs_get_audio(), 0, onAudio, nullptr);
+		checkRun(started, e.delay(), c1, c2, c3, c4);
+		e.stop();
+		os_sleep_ms(300);
+	}
+
+	e.setMusic("");
+	obs_set_output_source(0, nullptr);
+	obs_source_release(program);
+	for (auto *s : {air, a, b}) {
+		obs_source_remove(obs_scene_get_source(s)); // as OBS does on exit
+		obs_scene_release(s);
+	}
+	obs_shutdown();
+	// OBS itself leaves 2 blocks behind when it starts and stops with no plugin.
+	CHECK(bnum_allocs() - leaksBefore <= 2, "no memory leaked (%ld blocks, OBS alone leaves 2)", bnum_allocs() - leaksBefore);
+	printf(failures ? "\n%d checks FAILED\n" : "\nall OBS tests passed\n", failures);
+	return failures != 0;
+}

@@ -1,5 +1,8 @@
 # Live editor
 
+**Now being built as an OBS plugin: see [obs-plugin](obs-plugin/).** The standalone
+app below is kept for reference.
+
 A Windows app that sits between two cameras (webcam + phone) and OBS, holds
 the picture back by a broadcast delay, and lets you cut between cameras inside
 that delay. See the v1 plan: https://claude.ai/artifact/3qriyf9YD1hi9eXhccEGmR
