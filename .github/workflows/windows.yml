@@ -1,0 +1,88 @@
+# Builds the OBS timeline plugin for Windows and tests it inside the official
+# OBS release. The finished plugin is attached to the run as "obs-timeline-windows".
+name: Windows plugin
+on:
+  pull_request:
+    paths: [obs-plugin/**, .github/workflows/windows.yml]
+  push:
+    branches: [main]
+    paths: [obs-plugin/**, .github/workflows/windows.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  OBS_VERSION: 33.0.3
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore OBS development files
+        id: sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            sdk
+            obs-src/.deps
+          key: obs-sdk-${{ env.OBS_VERSION }}-2
+
+      - name: Build OBS development files
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          git clone --depth 1 --branch $env:OBS_VERSION https://github.com/obsproject/obs-studio.git obs-src
+          cmake -S obs-src -B obs-src/build -A x64 -DENABLE_PLUGINS=OFF -DENABLE_CORE_MODULES=OFF -DENABLE_FRONTEND=OFF -DENABLE_BROWSER=OFF -DENABLE_SCRIPTING=OFF "-DOBS_VERSION_OVERRIDE=$env:OBS_VERSION"
+          cmake --build obs-src/build --target obs-frontend-api --config RelWithDebInfo --parallel
+          cmake --install obs-src/build --component Development --config RelWithDebInfo --prefix "$PWD/sdk"
+
+      - name: Keep them for next time
+        if: steps.sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            sdk
+            obs-src/.deps
+          key: ${{ steps.sdk.outputs.cache-primary-key }}
+
+      - name: Build the plugin
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          $deps = (Get-ChildItem obs-src/.deps -Directory | ForEach-Object { $_.FullName -replace '\\', '/' }) -join ';'
+          $sdk = "$PWD/sdk" -replace '\\', '/'
+          cmake -S obs-plugin -B build -A x64 -DBUILD_TESTS=ON "-DCMAKE_PREFIX_PATH=$sdk;$deps"
+          cmake --build build --config RelWithDebInfo --parallel
+          cmake --install build --config RelWithDebInfo --prefix "$PWD/package"
+          Get-ChildItem package -Recurse -File | ForEach-Object { $_.FullName }
+
+      - name: Attach the plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-timeline-windows
+          path: package
+          if-no-files-found: error
+
+      - name: Unit tests
+        run: build/RelWithDebInfo/unit-tests.exe
+
+      - name: Get the official OBS release
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          curl.exe -sSfL -o obs.zip "https://github.com/obsproject/obs-studio/releases/download/$env:OBS_VERSION/OBS-Studio-$env:OBS_VERSION-Windows-x64.zip"
+          Expand-Archive obs.zip obs
+          Copy-Item build/RelWithDebInfo/obs-test.exe obs/bin/64bit/
+
+      - name: The plugin loads in OBS
+        working-directory: obs/bin/64bit
+        run: ./obs-test.exe ../.. -1 "$env:GITHUB_WORKSPACE/package/obs-timeline/obs-timeline.dll"
+
+      - name: Record, cut, fade and play back in OBS
+        working-directory: obs/bin/64bit
+        run: ./obs-test.exe ../.. 1
