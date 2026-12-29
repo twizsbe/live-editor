@@ -89,6 +89,7 @@ private:
 	void showRunning(bool running);
 	void rebuildSceneButtons();
 	void applyTransition();
+	void placeAtBottom();
 	void pickMusic(const QString &path);
 	void say(const QString &text);
 
@@ -107,6 +108,7 @@ private:
 	QString musicPath_;
 	QStringList savedScenes_;
 	int64_t messageUntil_ = 0;
+	bool placed_ = false;
 };
 
 } // namespace tl

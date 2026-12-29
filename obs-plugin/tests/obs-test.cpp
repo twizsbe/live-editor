@@ -330,7 +330,7 @@ static std::string dataDir(const std::string &prefix, const std::string &module)
 
 int main(int argc, char **argv)
 {
-	setvbuf(stdout, nullptr, _IOLBF, 0);
+	setvbuf(stdout, nullptr, _IONBF, 0); // Windows has no line buffering
 	const std::string prefix = argc > 1 ? argv[1] : "/usr";
 	const int rounds = argc > 2 ? atoi(argv[2]) : 2;
 	const long leaksBefore = bnum_allocs();

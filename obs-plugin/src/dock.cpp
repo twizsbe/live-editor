@@ -2,12 +2,14 @@
 #include "engine.hpp"
 #include <QComboBox>
 #include <QContextMenuEvent>
+#include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
+#include <QMainWindow>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
@@ -153,8 +155,10 @@ void TimelineView::paintEvent(QPaintEvent *)
 	};
 	p.save();
 	p.setClipRect(r.adjusted(-2, -2, 2, 2));
+	const int64_t recorded = w.start + e.untilOnAir(); // before this there is nothing
 	for (auto &b : e.edl().blocks(w.start, w.end))
-		drawBlock(xOf(b.start, w), xOf(b.end, w), b.track, b.fade, 0.45);
+		if (b.end > recorded)
+			drawBlock(xOf(std::max(b.start, recorded), w), xOf(b.end, w), b.track, b.fade && b.start > recorded, 0.45);
 	if (paintFrom_ != NONE && brush_ >= 0 && mouseX_ >= 0) {
 		const double a = xOf(paintFrom_, w);
 		drawBlock(std::min(a, mouseX_), std::max(a, mouseX_), brush_, false, 0.8);
@@ -664,6 +668,21 @@ void Dock::tick()
 	status_->setText(text + tr(" Memory: %1 MB.").arg(bytes / 1000000));
 }
 
+// OBS hides new panels at first. Show this one, once, across the whole width
+// below OBS's own; after that its place is up to the user.
+void Dock::placeAtBottom()
+{
+	auto *window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	auto *panel = qobject_cast<QDockWidget *>(parentWidget());
+	if (!window || !panel)
+		return;
+	panel->setFloating(false);
+	window->addDockWidget(Qt::BottomDockWidgetArea, panel, Qt::Vertical);
+	panel->show();
+	placed_ = true;
+	save();
+}
+
 // Settings live in the plugin's own config file, not in the scene collection.
 void Dock::load()
 {
@@ -677,6 +696,7 @@ void Dock::load()
 			volume_->setValue((int)obs_data_get_int(d, "volume"));
 		if (obs_data_has_user_value(d, "fade_ms"))
 			fadeMs_->setValue((int)obs_data_get_int(d, "fade_ms"));
+		placed_ = obs_data_get_bool(d, "placed");
 		const QString song = QString::fromUtf8(obs_data_get_string(d, "music"));
 		savedScenes_ = QString::fromUtf8(obs_data_get_string(d, "scenes")).split('\n', Qt::SkipEmptyParts);
 		if (QFileInfo::exists(song))
@@ -684,11 +704,17 @@ void Dock::load()
 		obs_data_release(d);
 	}
 	refreshScenes();
+	if (placed_)
+		return;
+	for (int i = 0; i < scenes_->count(); i++) // first time: everything on
+		scenes_->item(i)->setCheckState(Qt::Checked);
+	placeAtBottom();
 }
 
 void Dock::save()
 {
 	obs_data_t *d = obs_data_create();
+	obs_data_set_bool(d, "placed", placed_);
 	obs_data_set_int(d, "delay", delay_->value());
 	obs_data_set_int(d, "volume", volume_->value());
 	obs_data_set_int(d, "fade_ms", fadeMs_->value());
