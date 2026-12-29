@@ -14,7 +14,7 @@ extern "C" {
 
 namespace tl {
 
-constexpr int64_t LEAD = 60 * MS; // sound is handed over this far ahead
+constexpr int64_t LEAD = 150 * MS; // sound is handed over this far ahead
 constexpr size_t FRAMES = 480;
 constexpr int WIDTH = 960;
 
@@ -263,17 +263,55 @@ SmallPicturePtr Review::fromFile(const std::string &path, int64_t start, int64_t
 	return pic;
 }
 
-void Review::closeDecoder()
+void Review::comingUp(int track, int64_t cut)
 {
-	avcodec_free_context(&codec_);
+	std::lock_guard<std::mutex> l(mutex_);
+	nextTrack_ = track;
+	nextCut_ = cut;
+}
+
+void Review::close(Decoder &d)
+{
+	avcodec_free_context(&d.codec);
+	av_frame_free(&d.last);
+	d = Decoder();
+}
+
+bool Review::decode(Decoder &d, int track, int64_t t, size_t most)
+{
+	// Carry on from the last picture if it is close behind; otherwise start
+	// again from the keyframe before t.
+	if (track != d.track || !d.codec || d.decoded == NONE || t < d.decoded || t > d.decoded + SEC) {
+		close(d);
+		d.codec = host_.decoder(track);
+		d.last = av_frame_alloc();
+		d.track = track;
+	}
+	const auto packets = d.codec ? host_.packets(track, d.decoded, t) : std::vector<Packet>();
+	for (size_t i = 0; i < std::min(most, packets.size()); i++) {
+		const Packet &p = packets[i];
+		if (av_new_packet(packet_, (int)p.data->size()) != 0)
+			break;
+		memcpy(packet_->data, p.data->data(), p.data->size());
+		packet_->pts = packet_->dts = p.ts;
+		if (p.key)
+			packet_->flags |= AV_PKT_FLAG_KEY;
+		avcodec_send_packet(d.codec, packet_);
+		av_packet_unref(packet_);
+		d.decoded = p.ts;
+		while (avcodec_receive_frame(d.codec, frame_) == 0) {
+			av_frame_unref(d.last);
+			av_frame_move_ref(d.last, frame_);
+			d.fresh = true;
+		}
+	}
+	return packets.size() <= most;
 }
 
 void Review::pictureLoop()
 {
-	AVPacket *packet = av_packet_alloc();
-	AVFrame *frame = av_frame_alloc(), *last = av_frame_alloc();
-	int track = -1;
-	int64_t decoded = NONE;
+	packet_ = av_packet_alloc();
+	frame_ = av_frame_alloc();
 	std::unique_lock<std::mutex> l(mutex_);
 	while (!quit_) {
 		if (!wanted_) {
@@ -281,13 +319,15 @@ void Review::pictureLoop()
 			continue;
 		}
 		wanted_ = false;
-		const int want = wantTrack_;
-		const int64_t t = wantTime_;
+		const int want = wantTrack_, coming = nextTrack_;
+		const int64_t t = wantTime_, cut = nextCut_;
 		if (!wantFile_.empty()) {
 			const std::string path = wantFile_;
 			const int64_t start = wantStart_;
 			l.unlock();
 			SmallPicturePtr pic = fromFile(path, start, t);
+			if (coming >= 0 && coming != want)
+				decode(next_, coming, cut, 3);
 			l.lock();
 			if (pic) {
 				seen_ = pic;
@@ -297,33 +337,13 @@ void Review::pictureLoop()
 		}
 		l.unlock();
 		file_.reset();
-		// Carry on from the last picture if it is close behind; otherwise
-		// start again from the keyframe before t.
-		if (want != track || decoded == NONE || t < decoded || t > decoded + SEC) {
-			closeDecoder();
-			codec_ = host_.decoder(want);
-			track = want;
-			decoded = NONE;
-		}
-		bool fresh = false;
-		for (auto &p : codec_ ? host_.packets(want, decoded, t) : std::vector<Packet>()) {
-			if (av_new_packet(packet, (int)p.data->size()) != 0)
-				break;
-			memcpy(packet->data, p.data->data(), p.data->size());
-			packet->pts = packet->dts = p.ts;
-			if (p.key)
-				packet->flags |= AV_PKT_FLAG_KEY;
-			avcodec_send_packet(codec_, packet);
-			av_packet_unref(packet);
-			decoded = p.ts;
-			while (avcodec_receive_frame(codec_, frame) == 0) {
-				av_frame_unref(last);
-				av_frame_move_ref(last, frame);
-				fresh = true;
-			}
-		}
+		if (want != now_.track && want == next_.track && next_.decoded <= t && next_.decoded > t - SEC)
+			std::swap(now_, next_);
+		decode(now_, want, t, SIZE_MAX);
+		const int64_t decoded = now_.decoded;
+		AVFrame *last = now_.last;
 		std::shared_ptr<SmallPicture> pic;
-		if (fresh) {
+		if (now_.fresh) {
 			pic = std::make_shared<SmallPicture>();
 			pic->ts = last->pts;
 			pic->width = std::min(WIDTH, last->width);
@@ -342,7 +362,11 @@ void Review::pictureLoop()
 			int stride[4] = {pic->width * 4};
 			sws_scale(sws_, last->data, last->linesize, 0, last->height, dst, stride);
 			av_frame_unref(last);
+			now_.fresh = false;
 		}
+		// A few pictures at a time, so the ones on screen keep coming.
+		if (coming >= 0 && coming != want)
+			decode(next_, coming, cut, 3);
 		l.lock();
 		if (pic) {
 			seen_ = pic;
@@ -355,12 +379,12 @@ void Review::pictureLoop()
 		}
 	}
 	l.unlock();
-	closeDecoder();
+	close(now_);
+	close(next_);
 	file_.reset();
 	sws_freeContext(sws_);
-	av_packet_free(&packet);
-	av_frame_free(&frame);
-	av_frame_free(&last);
+	av_packet_free(&packet_);
+	av_frame_free(&frame_);
 }
 
 } // namespace tl

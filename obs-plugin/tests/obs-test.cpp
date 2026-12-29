@@ -303,20 +303,20 @@ static void checkReview(Engine &e, int64_t phoneBeep, int64_t shown)
 		obs_source_add_audio_capture_callback(r->speaker(), listen, nullptr);
 		e.playReview(phoneBeep - 300 * MS);
 		const int64_t early = r->position() - (phoneBeep - 300 * MS);
-		os_sleep_ms(550);
+		os_sleep_ms(650);
 		r->pause();
 		obs_source_remove_audio_capture_callback(r->speaker(), listen, nullptr);
 		std::lock_guard<std::mutex> l(soundMutex);
 		std::vector<float> stream = std::move(sound);
 		sound = heard;
-		// Silence of 60 ms comes first, then the sound from 300 ms before.
-		const size_t at = (size_t)(360 * RATE / 1000 + 1000);
+		// Silence of 150 ms comes first, then the sound from 300 ms before.
+		const size_t at = (size_t)(450 * RATE / 1000 + 1000);
 		const bool enough = sound.size() > at + 480;
 		auto level = [&](int v) { return enough ? std::abs(tone(at, TONE[v])) / LOUD[v] : -1; };
 		const bool phone = only != HOME, home = only == HOME;
 		const bool good = std::fabs(level(PHONE) - phone) < 0.05 && std::fabs(level(HOME) - home) < 0.05 &&
 				  std::fabs(level(GLOBAL_MIC) - (only < 0)) < 0.05 && level(SECRET) < 0.02 &&
-				  std::fabs(level(SHARED_MIC) - 1) < 0.05 && early <= 0 && early > -100 * MS;
+				  std::fabs(level(SHARED_MIC) - 1) < 0.05 && early <= 0 && early > -200 * MS;
 		CHECK(good, "review plays %s, at the right moment", only < 0 ? "the edit" : only == HOME ? "only home" : "only the phone");
 		if (!good)
 			printf("  home %.2f phone %.2f mic %.2f shared %.2f, starts %.0f ms early\n", level(HOME), level(PHONE),
@@ -348,6 +348,24 @@ static void checkReview(Engine &e, int64_t phoneBeep, int64_t shown)
 				 std::llabs(t0 + n * FRAME - p->ts) > FRAME / 2;
 		}
 	CHECK(wrong == 0, "review shows the exact picture of either camera (%d wrong)", wrong);
+
+	// Played as the panel does, across a cut to the other camera.
+	const int64_t cut = shown - 500 * MS, from = cut - 1500 * MS, began = (int64_t)os_gettime_ns();
+	int asked = 0, late = 0;
+	int64_t worst = 0;
+	for (int64_t t; (t = from + (int64_t)os_gettime_ns() - began) < cut + SEC; asked++) {
+		const int track = t < cut ? HOME : PHONE;
+		r->comingUp(t < cut ? PHONE : -1, cut);
+		r->look(track, t);
+		const auto p = r->seen(track, t);
+		const int64_t behind = p ? std::llabs(p->ts - t) : 150 * MS;
+		if (asked > 30) {
+			late += behind > 80 * MS;
+			worst = std::max(worst, behind);
+		}
+		os_sleep_ms(16);
+	}
+	CHECK(late <= asked / 20, "playing on past a cut keeps the picture moving (%d of %d late, worst %.0f ms)", late, asked, worst / 1e6);
 }
 
 static void checkPreviews(Engine &e, int64_t past)

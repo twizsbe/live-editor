@@ -85,7 +85,7 @@ private:
 	QSpinBox *fadeMs_;
 	QLabel *status_;
 	TimelineView *view_;
-	QTimer timer_;
+	QTimer timer_, playTimer_; // the second runs only while the blue line plays
 	QString musicPath_;
 	QStringList savedScenes_;
 	int64_t messageUntil_ = 0;

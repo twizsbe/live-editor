@@ -173,6 +173,16 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	volume(view_->musicVolume, Lane::Music);
 	volume(view_->effectsVolume, Lane::Effects);
 	connect(&timer_, &QTimer::timeout, this, &Dock::tick);
+	playTimer_.setTimerType(Qt::PreciseTimer);
+	connect(&playTimer_, &QTimer::timeout, this, [this] {
+		Review *r = Engine::get().review();
+		if (!r || !r->playing()) {
+			playTimer_.stop();
+			return;
+		}
+		showMonitor();
+		view_->update();
+	});
 	refreshTransitions();
 	showRunning(false);
 }
@@ -497,6 +507,7 @@ void Dock::playOrPause()
 		return;
 	}
 	const std::string desktop = e.playReview(view_->cursor());
+	playTimer_.start(16); // as smooth as the screen
 	if (!desktop.empty())
 		say(tr("While you listen, viewers don't get \"%1\", or they would hear this too.")
 			    .arg(QString::fromStdString(desktop)));
@@ -511,8 +522,19 @@ void Dock::showMonitor()
 	if (!monitor_ || !r)
 		return;
 	const int64_t playhead = e.playhead();
-	if (r->playing())
+	if (r->playing()) {
 		view_->setCursor(r->position());
+		int next = -1;
+		int64_t cut = 0;
+		if (hear_->currentData().toInt() < 0) {
+			const auto blocks = e.edl().blocks(r->position(), r->position() + 2 * SEC);
+			if (blocks.size() > 1) {
+				next = blocks[1].track;
+				cut = blocks[1].start;
+			}
+		}
+		r->comingUp(next, cut);
+	}
 	play_->setText(r->playing() ? tr("Pause") : tr("Play"));
 	int track = -1;
 	int64_t t = r->playing() ? NONE : view_->lookingAt(track);
@@ -538,7 +560,10 @@ void Dock::showMonitor()
 	if (ClipInfo c; track < 0 && e.clips().videoAt(t, t, c)) {
 		const int id = 1000 + c.id; // apart from the cameras
 		r->lookAtFile(id, t, c.path, c.start);
-		monitor_->setPicture(r->seen(id, t), caption(QFileInfo(QString::fromStdString(c.path)).completeBaseName()),
+		const SmallPicturePtr p = r->seen(id, t);
+		if (!p && r->playing())
+			return; // the last picture stays until this one is ready
+		monitor_->setPicture(p, caption(QFileInfo(QString::fromStdString(c.path)).completeBaseName()),
 				     false);
 		return;
 	}
@@ -553,6 +578,8 @@ void Dock::showMonitor()
 		r->look(track, t);
 		p = r->seen(track, t);
 	}
+	if (!p && r->playing() && t > playhead)
+		return;
 	if (!p)
 		p = e.pictureAt(track, t);
 	monitor_->setPicture(p, caption(name), false);
