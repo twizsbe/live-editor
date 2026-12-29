@@ -215,6 +215,9 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 		     int64_t c6, int64_t clip)
 {
 	const int64_t half = 250 * MS;
+	// A cut lands on the nearestest picture. OBS's pictures can shift a few ms
+	// against our count when it starts up slowly.
+	const int64_t nearest = FRAME / 2;
 	size_t early = 0, judged = 0, wrongDelay = 0, jumps = 0, wrongScene = 0, fadeFrames = 0;
 	double lastFade = 1.1, midFade = -1;
 	bool fadeRises = false;
@@ -247,7 +250,7 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 		// Clicks happen between two pictures; either may be the first.
 		if (std::llabs(content - c5) <= FRAME || std::llabs(content - c6) <= FRAME)
 			continue;
-		const bool b = (content >= c1 - MS && content < c2) || (content >= c3 - MS && content < c4 - MS) ||
+		const bool b = (content >= c1 - nearest && content < c2) || (content >= c3 - nearest && content < c4 - nearest) ||
 			       (content >= c5 && content < c6);
 		if (b ? s.blue < 0.9 : s.blue > 0.1 || s.blue < 0) {
 			wrongScene++;
