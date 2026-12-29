@@ -139,6 +139,27 @@ static void audioComesBackSampleForSample()
 	CHECK(a[0] == 0.f && a[999] == 0.f); // dropped audio reads as silence
 }
 
+// A push that runs over into the next one (its source began part way in).
+static void overlapKeepsBothPushes()
+{
+	PcmRing r(48000, 2);
+	std::vector<float> l(1024), rr(1024);
+	const float *in[2] = {l.data(), rr.data()};
+	for (int at : {0, 1024, 2300, 3072}) { // the third should start at 2048
+		for (int i = 0; i < 1024; i++)
+			l[i] = float(at + i), rr[i] = -l[i];
+		r.push(int64_t(at) * SEC / 48000, in, 1024);
+	}
+	std::vector<float> a(4096, 0.f), b(4096, 0.f);
+	float *out[2] = {a.data(), b.data()};
+	r.mixInto(0, out, 4096, [](size_t) { return 1.0f; });
+	for (int i = 0; i < 4096; i++) {
+		const float want = i >= 2048 && i < 2300 ? 0.f : float(i);
+		CHECK(a[i] == want && b[i] == -want);
+	}
+	CHECK(r.seams().size() == 2);
+}
+
 int main()
 {
 	untouchedTimeIsDefault();
@@ -150,6 +171,7 @@ int main()
 	rangeRestoresWhatFollowed();
 	pruneChangesNothingAhead();
 	audioComesBackSampleForSample();
+	overlapKeepsBothPushes();
 	printf(failures ? "%d checks failed\n" : "all unit tests passed\n", failures);
 	return failures != 0;
 }

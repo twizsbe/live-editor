@@ -463,7 +463,11 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 			continue;
 		const bool b = (content >= c1 && content < c2) || (content >= c3 && content < c4) || (content >= c5 && content < c6);
 		beeps++;
-		wrongBeep += std::fabs(level(b) - 1) > 0.05 || level(!b) > 0.05 || level(SECRET) > 0.02;
+		const bool off = std::fabs(level(b) - 1) > 0.05 || level(!b) > 0.05 || level(SECRET) > 0.02;
+		wrongBeep += off;
+		if (off)
+			printf("  beep at %.3f s: home %.3f phone %.3f mic %.3f shared %.3f\n", (content - started) / 1e9, level(HOME),
+			       level(PHONE), level(GLOBAL_MIC), level(SHARED_MIC));
 		// Onset: slide a 1 ms window until the beep appears.
 		int64_t on = at - 2400;
 		while (on < at + 2400 && std::abs(tone(on, TONE[b], 48)) < 0.12)

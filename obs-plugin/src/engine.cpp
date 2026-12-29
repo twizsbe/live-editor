@@ -189,6 +189,14 @@ void Engine::stop()
 		previews.swap(previews_);
 	}
 	previews.reset(); // uses the tracks' scenes
+	auto report = [this](const std::string &name, const PcmRing &ring) {
+		for (auto &s : ring.seams())
+			blog(LOG_INFO, "[timeline] sound of %s: %s of %.1f ms at %.3f s", name.c_str(),
+			     s.samples > 0 ? "a gap" : "an overlap", std::abs(s.samples) / 48., double(s.ts - startedAt_) / SEC);
+	};
+	for (auto &t : tracks)
+		report("'" + t->name() + "'", t->audio());
+	report("everything global", live_->everywhere());
 	tracks.clear(); // waits for the audio thread, so live_ is free after this
 	{
 		std::lock_guard<std::mutex> l(tracksMutex_);
