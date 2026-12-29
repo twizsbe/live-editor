@@ -215,7 +215,7 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 		     int64_t c6, int64_t clip)
 {
 	const int64_t half = 250 * MS;
-	// A cut lands on the nearestest picture. OBS's pictures can shift a few ms
+	// A cut lands on the nearest picture. OBS's pictures can shift a few ms
 	// against our count when it starts up slowly.
 	const int64_t nearest = FRAME / 2;
 	size_t early = 0, judged = 0, wrongDelay = 0, jumps = 0, wrongScene = 0, fadeFrames = 0;
@@ -329,7 +329,8 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 		hi = std::max(hi, std::abs(m));
 	}
 	CHECK(worstPhase < 5, "music never skips a sample across cuts and loops (phase moved %.2f deg)", worstPhase);
-	CHECK(hi - lo < 0.01, "music volume is steady (%.3f to %.3f)", lo, hi);
+	// Beeps that start part way into a window smear a little into this tone.
+	CHECK(hi - lo < 0.02, "music volume is steady (%.3f to %.3f)", lo, hi);
 }
 
 static std::string dataDir(const std::string &prefix, const std::string &module)
