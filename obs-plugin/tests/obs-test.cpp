@@ -249,7 +249,12 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 			continue;
 		const bool b = (content >= c1 - MS && content < c2) || (content >= c3 - MS && content < c4 - MS) ||
 			       (content >= c5 && content < c6);
-		wrongScene += b ? s.blue < 0.9 : s.blue > 0.1 || s.blue < 0;
+		if (b ? s.blue < 0.9 : s.blue > 0.1 || s.blue < 0) {
+			wrongScene++;
+			auto from = [&](int64_t c) { return (double)(content - c) / MS; };
+			printf("  wrong: %.0f%% phone; ms from the cuts: %.1f %.1f %.1f %.1f, clicks: %.1f %.1f\n", s.blue * 100,
+			       from(c1), from(c2), from(c3), from(c4), from(c5), from(c6));
+		}
 	}
 	CHECK(early == 0, "nothing shows before the delay has passed (%zu early pictures)", early);
 	CHECK(judged > 250, "%zu pictures checked", judged);
