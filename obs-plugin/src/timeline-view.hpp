@@ -64,12 +64,15 @@ private:
 	};
 	void pointCursor(double x);
 	void turnPage();
-	bool busy() const { return scrubbing_ || dragging_ != NONE || paintFrom_ != NONE || clip_ >= 0; }
+	bool busy() const { return scrubbing_ || carrying_ || dragging_ != NONE || paintFrom_ != NONE || clip_ >= 0; }
 	double xOf(int64_t t) const;
 	int64_t timeAt(double x) const;
 	int64_t cutNear(double x) const; // NONE = none
 	QRectF cameras() const;
 	QRectF row(Lane lane) const;
+	bool blockAt(double x, Block &out) const;
+	void dropBlock(double x);
+	void cameraMenu(QContextMenuEvent *ev);
 	Lane laneAt(double y) const;
 	bool onCameras(double y) const;
 	std::vector<Drawn> drawnClips() const;
@@ -83,6 +86,9 @@ private:
 	double pressX_ = -1;       // until the mouse moves enough to be a drag
 	int64_t dragging_ = NONE;  // cut being moved
 	int64_t paintFrom_ = NONE; // start of the range being painted
+	bool carrying_ = false;    // dragging a block of the cameras
+	Block block_{};
+	double carryX_ = 0;        // where it was grabbed
 	int clip_ = -1;            // file being moved or trimmed, -1 = none
 	bool trimming_ = false;
 	int64_t clipGrab_ = 0;     // where in the file it was grabbed

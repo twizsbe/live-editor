@@ -385,6 +385,84 @@ int Engine::addClip(const std::string &path, Lane lane, int64_t start)
 			: -1;
 }
 
+int Engine::addFootage(int track, int64_t from, int64_t to, int64_t start, bool moved)
+{
+	auto f = std::make_shared<Footage>();
+	std::string name;
+	{
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		Track *k = find(track);
+		if (!running_ || !k)
+			return -1;
+		name = k->name();
+		f->packets = k->packets(NONE, from);
+		if (f->packets.empty())
+			return -1; // not recorded, or gone from memory
+		auto rest = k->packets(from, to);
+		f->packets.insert(f->packets.end(), rest.begin(), rest.end());
+		// What is happening now is still on its way through the encoder.
+		to = std::min(to, f->packets.back().ts + settings_.frame);
+		if (to - from < 200 * MS)
+			return -1;
+		f->track = track;
+		f->moved = moved;
+		f->from = from;
+		f->length = to - from;
+		f->extra = k->extraData();
+		const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
+		for (auto &s : f->sound)
+			s.resize(size_t((to - from) / MS * rate / 1000));
+		float *out[2] = {f->sound[0].data(), f->sound[1].data()};
+		auto full = [](size_t) { return 1.0f; };
+		k->audio().mixInto(from, out, f->sound[0].size(), full);
+		live_->everywhere().mixInto(from, out, f->sound[0].size(), full);
+	}
+	return clips_.add(Media(name, f), Lane::Footage, start, audio_output_get_sample_rate(obs_get_audio()), lockedUntil());
+}
+
+bool Engine::moveBlock(const Block &block, int64_t by)
+{
+	const int64_t from = std::max({block.start, playhead(), startedAt_}), to = block.end;
+	// Whoever is before or after fills the gap, else any other camera.
+	int filler = -1;
+	const auto blocks = edl_.blocks(startedAt_, liveEdge());
+	for (size_t i = 0; i < blocks.size(); i++)
+		if (blocks[i].start <= from && from < blocks[i].end) {
+			for (size_t j = i; j-- > 0 && filler < 0;)
+				if (blocks[j].track != block.track)
+					filler = blocks[j].track;
+			for (size_t j = i + 1; j < blocks.size() && filler < 0; j++)
+				if (blocks[j].track != block.track)
+					filler = blocks[j].track;
+		}
+	for (auto &t : tracks())
+		if (filler < 0 && t.id != block.track)
+			filler = t.id;
+	if (addFootage(block.track, from, to, from + by, true) < 0)
+		return false;
+	Cut c;
+	c.track = filler;
+	if (filler >= 0)
+		edl_.setRange(std::max(from, lockedUntil() + 20 * MS), to, c, lockedUntil());
+	return true;
+}
+
+bool Engine::putBack(int clip)
+{
+	for (auto &c : clips_.list()) {
+		if (c.id != clip || !c.footage || !c.footage->moved)
+			continue;
+		Cut back;
+		back.track = c.footage->track;
+		const int64_t from = c.footage->from;
+		if (c.started || !edl_.setRange(from, from + c.footage->length, back, lockedUntil()))
+			return false;
+		clips_.remove(clip);
+		return true;
+	}
+	return false;
+}
+
 SmallPicturePtr Engine::livePicture(int track) const
 {
 	std::lock_guard<std::mutex> l(tracksMutex_);
@@ -453,7 +531,7 @@ void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
 	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
 	const int64_t t = ts - settings_.delay;
 	mixScenes(t, out, frames, -1);
-	const bool song = clips_.mixInto(t, out, frames, rate, {volume_[0], volume_[1], volume_[2]});
+	const bool song = clips_.mixInto(t, out, frames, rate, {volume_[0], volume_[1], volume_[2], volume_[3]});
 	clips_.prune(t - (HISTORY - 1) * settings_.delay);
 	std::lock_guard<std::mutex> l(musicMutex_);
 	if (music_) {
@@ -605,10 +683,11 @@ void Engine::tickVideo(int64_t t)
 	closing_.erase(std::remove_if(closing_.begin(), closing_.end(), [](auto &p) { return p->finished(); }), closing_.end());
 	videoOnAir_ = -1;
 	ClipInfo now, coming;
-	const bool playing = clips_.videoAt(t, t, now);
-	const bool soon = clips_.videoAt(playing ? now.end : t, t + 3 * SEC, coming);
+	int64_t next = 0;
+	const bool playing = clips_.videoAt(t, now), soon = clips_.videoAfter(t, t + 3 * SEC, coming, next);
 	auto wanted = [&](const Video &v) {
-		return (playing && v.id == now.id && v.start == now.start) || (soon && v.id == coming.id && v.start == coming.start);
+		return (playing && v.id == now.id && v.start == now.start && v.from <= t) ||
+		       (soon && v.id == coming.id && v.start == coming.start && v.from == next);
 	};
 	for (auto it = videos_.begin(); it != videos_.end();) {
 		if (wanted(*it)) {
@@ -623,20 +702,20 @@ void Engine::tickVideo(int64_t t)
 		gs_texture_destroy(old);
 		obs_leave_graphics();
 	}
-	auto open = [&](const ClipInfo &c) {
+	auto open = [&](const ClipInfo &c, int64_t from) {
 		for (auto &v : videos_)
-			if (v.id == c.id)
+			if (v.id == c.id && v.start == c.start && (v.from == from || from <= t))
 				return;
-		videos_.push_back({c.id, c.start, std::make_unique<VideoPlayer>(c.path), {}, nullptr});
+		videos_.push_back({c.id, c.start, from, std::make_unique<VideoPlayer>(c.media(), from - c.start), {}, nullptr});
 	};
 	if (playing)
-		open(now);
+		open(now, t);
 	if (soon)
-		open(coming);
+		open(coming, next);
 	if (playing)
 		videoOnAir_ = now.id;
 	for (auto &v : videos_) {
-		if (v.id != videoOnAir_ || !v.player->advance(t - v.start, v.picture))
+		if (v.id != videoOnAir_ || v.from > t || !v.player->advance(t - v.start, v.picture))
 			continue;
 		const FilePicture &p = v.picture;
 		obs_enter_graphics();

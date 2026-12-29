@@ -557,9 +557,9 @@ void Dock::showMonitor()
 		return ahead >= 0 ? tr("%1, goes out in %2").arg(name, clockText(ahead))
 				  : tr("%1, went out %2 ago").arg(name, clockText(-ahead));
 	};
-	if (ClipInfo c; track < 0 && e.clips().videoAt(t, t, c)) {
+	if (ClipInfo c; track < 0 && e.clips().videoAt(t, c)) {
 		const int id = 1000 + c.id; // apart from the cameras
-		r->lookAtFile(id, t, c.path, c.start);
+		r->lookAtFile(id, t, c.media(), c.start);
 		const SmallPicturePtr p = r->seen(id, t);
 		if (!p && r->playing())
 			return; // the last picture stays until this one is ready
@@ -591,7 +591,7 @@ void Dock::showNextVideo(const ClipInfo &video)
 		nextVideo_ = video.id;
 		nextVideoPicture_ = nullptr;
 		FilePicture first;
-		if (VideoReader file(video.path, 480, 270); file.ok() && file.next(first)) {
+		if (VideoReader file(video.media(), 480, 270); file.ok() && file.at(0, first)) {
 			auto p = std::make_shared<SmallPicture>();
 			p->width = first.width;
 			p->height = first.height;
@@ -615,7 +615,8 @@ void Dock::showPictures()
 							  : view_->hovered() != NONE ? view_->hovered()
 							  : view_->cursor();
 	ClipInfo video;
-	const int onAir = e.untilOnAir() > 0 || e.clips().videoAt(playhead, playhead, video) ? -1 : e.onAir();
+	const bool covered = e.clips().videoAt(playhead, video);
+	const int onAir = e.untilOnAir() > 0 ? -1 : !covered ? e.onAir() : video.footage ? video.footage->track : -1;
 	auto name = [&](int id) {
 		for (auto &c : boxes_)
 			if (c.id == id)
@@ -626,7 +627,7 @@ void Dock::showPictures()
 		c.box->setPicture(at == NONE ? e.livePicture(c.id) : e.pictureAt(c.id, at), c.name, c.id == onAir);
 	int64_t videoStart = INT64_MAX;
 	for (auto &c : e.clips().list())
-		if (c.lane == Lane::Video && c.start > playhead && c.start < videoStart) {
+		if ((c.lane == Lane::Video || c.footage) && c.start > playhead && c.start < videoStart) {
 			video = c;
 			videoStart = c.start;
 		}

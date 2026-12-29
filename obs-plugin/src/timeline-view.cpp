@@ -91,6 +91,8 @@ QRectF TimelineView::cameras() const
 QRectF TimelineView::row(Lane lane) const
 {
 	const QRectF v = cameras();
+	if (lane == Lane::Footage)
+		return v;
 	const double y = lane == Lane::Video   ? RULER
 			 : lane == Lane::Music ? v.bottom() + GAP
 					       : v.bottom() + ROW + 2 * GAP;
@@ -192,6 +194,19 @@ int64_t TimelineView::cutNear(double x) const
 	return best;
 }
 
+// The block of the cameras' track under x, without what has gone out of it.
+bool TimelineView::blockAt(double x, Block &out) const
+{
+	Engine &e = Engine::get();
+	const int64_t t = timeAt(x);
+	for (auto &b : e.edl().blocks(std::max(e.playhead(), e.startedAt()), e.liveEdge()))
+		if (t >= b.start && t < b.end) {
+			out = b;
+			return true;
+		}
+	return false;
+}
+
 // Sound effects that overlap are stacked, so each can still be grabbed.
 std::vector<TimelineView::Drawn> TimelineView::drawnClips() const
 {
@@ -202,7 +217,9 @@ std::vector<TimelineView::Drawn> TimelineView::drawnClips() const
 	std::sort(clips.begin(), clips.end(), [](const ClipInfo &a, const ClipInfo &b) { return a.start < b.start; });
 	for (auto &c : clips) {
 		const double a = xOf(c.start), b = std::max(a + 8, xOf(c.end));
-		out.push_back({c, QRectF(a, row(c.lane).top() + 1, b - a, ROW - 2)});
+		const QRectF r = row(c.lane);
+		const double in = c.lane == Lane::Footage ? 3 : 1;
+		out.push_back({c, QRectF(a, r.top() + in, b - a, r.height() - 2 * in)});
 		size_t l = 0;
 		if (c.lane == Lane::Effects) {
 			while (l < levels.size() && levels[l] > a)
@@ -263,12 +280,16 @@ void TimelineView::paintClips(QPainter &p, const QColor &ink, const QColor &quie
 	p.setClipRect(QRectF(cameras().left(), 0, cameras().width(), height()));
 	for (size_t i = 0; i < clips.size(); i++) {
 		const auto &[c, b] = clips[i];
-		QColor fill = laneColour(c.lane);
-		p.setPen(QPen(fill, 1.5));
+		QColor fill = c.footage ? colour(c.footage->track) : laneColour(c.lane);
+		if (c.footage) // hides the camera it covers
+			p.fillRect(b, palette().color(QPalette::Window));
+		p.setPen(QPen(fill, c.footage ? 2.5 : 1.5));
 		fill.setAlphaF(c.done ? 0.2f : c.id == clip_ ? 0.8f : 0.5f);
 		p.setBrush(fill);
 		p.drawRoundedRect(b, 4, 4);
-		const QString name = QFileInfo(QString::fromStdString(c.path)).completeBaseName();
+		const QString file = QString::fromStdString(c.path);
+		const QString name = c.footage ? tr("%1, from %2").arg(file, clockText(c.footage->from - Engine::get().startedAt()))
+					       : QFileInfo(file).completeBaseName();
 		QRectF text = b.intersected(row(c.lane)).adjusted(6, 0, -6, 0);
 		if (text.width() < 30 && c.lane == Lane::Effects) {
 			// Too short to write on: beside it, up to the next sound.
@@ -345,6 +366,10 @@ void TimelineView::paintEvent(QPaintEvent *)
 		const double a = xOf(paintFrom_), b = std::min(mouse_.x(), liveX);
 		drawBlock(std::min(a, b), std::max(a, b), brush_, false, 0.8);
 	}
+	if (carrying_) {
+		const double by = mouse_.x() - carryX_;
+		drawBlock(xOf(block_.start) + by, xOf(block_.end) + by, block_.track, false, 0.85);
+	}
 	// Gone out, or too late to change: shaded.
 	QColor shade = palette().color(QPalette::Window);
 	shade.setAlphaF(0.55f);
@@ -420,9 +445,8 @@ void TimelineView::mousePressEvent(QMouseEvent *ev)
 		pointCursor(x);
 		return;
 	}
-	if (!onCameras(mouse_.y())) {
-		const auto clips = drawnClips();
-		const Drawn *d = hit(clips, ev->position());
+	const auto clips = drawnClips();
+	if (const Drawn *d = hit(clips, ev->position()); d || !onCameras(mouse_.y())) {
 		if (!d || d->clip.done)
 			return;
 		// The right edge trims; on a very short one the whole of it moves.
@@ -436,6 +460,9 @@ void TimelineView::mousePressEvent(QMouseEvent *ev)
 		dragging_ = cut;
 	else if (brush_ >= 0)
 		paintFrom_ = std::min(timeAt(x), e.liveEdge());
+	else
+		carrying_ = blockAt(x, block_);
+	carryX_ = x;
 }
 
 void TimelineView::mouseMoveEvent(QMouseEvent *ev)
@@ -461,8 +488,8 @@ void TimelineView::mouseMoveEvent(QMouseEvent *ev)
 			clip_ = -1;
 			emit refused(tr("That one is already playing. Right-click it to stop it, "
 					"or drag its right edge to end it sooner."));
-		} else if (dragging_ == NONE && paintFrom_ == NONE && clip_ < 0 && onCameras(mouse_.y())) {
-			emit refused(tr("Pick a camera above first, then drag across the part it should cover."));
+		} else if (dragging_ == NONE && paintFrom_ == NONE && clip_ < 0 && !carrying_ && onCameras(mouse_.y())) {
+			emit refused(tr("That part has already gone out."));
 		}
 	}
 	const int64_t at = timeAt(mouse_.x()), soonest = e.lockedUntil() + 50 * MS;
@@ -475,9 +502,8 @@ void TimelineView::mouseMoveEvent(QMouseEvent *ev)
 		e.clips().trim(clip_, std::max(at, soonest), e.lockedUntil());
 	else if (clip_ >= 0)
 		e.clips().move(clip_, laneAt(mouse_.y()), std::max(at - clipGrab_, soonest), e.lockedUntil());
-	if (mouse_.y() >= RULER && !onCameras(mouse_.y())) {
-		const auto clips = drawnClips();
-		const Drawn *d = hit(clips, mouse_);
+	const auto clips = drawnClips();
+	if (const Drawn *d = hit(clips, mouse_); mouse_.y() >= RULER && (d || !onCameras(mouse_.y()))) {
 		const bool edge = d && d->rect.width() > 3 * GRAB && d->rect.right() - mouse_.x() < GRAB;
 		setCursor(trimming_ || edge ? Qt::SizeHorCursor : d ? Qt::SizeAllCursor : Qt::ArrowCursor);
 		setToolTip(d ? QString("%1  (%2)").arg(QFileInfo(QString::fromStdString(d->clip.path)).fileName(),
@@ -487,7 +513,9 @@ void TimelineView::mouseMoveEvent(QMouseEvent *ev)
 		setToolTip({});
 		setCursor(dragging_ != NONE || cutNear(mouse_.x()) != NONE ? Qt::SizeHorCursor
 			  : brush_ >= 0                                    ? Qt::CrossCursor
-									   : Qt::ArrowCursor);
+			  : onCameras(mouse_.y()) && timeAt(mouse_.x()) > e.playhead() && at < e.liveEdge()
+				  ? Qt::SizeAllCursor
+				  : Qt::ArrowCursor);
 	}
 	update();
 }
@@ -497,15 +525,18 @@ void TimelineView::mouseReleaseEvent(QMouseEvent *ev)
 	if (ev->button() != Qt::LeftButton)
 		return;
 	const int64_t from = paintFrom_;
-	const bool click = pressX_ >= 0 && !scrubbing_;
+	const bool click = pressX_ >= 0 && !scrubbing_, carried = carrying_ && !click;
 	pressX_ = -1;
 	scrubbing_ = false;
 	dragging_ = paintFrom_ = NONE;
+	carrying_ = false;
 	clip_ = -1;
 	trimming_ = false;
 	Engine &e = Engine::get();
 	if (click && e.running())
 		pointCursor(ev->position().x());
+	if (carried && e.running())
+		dropBlock(ev->position().x());
 	if (click || from == NONE || !e.running())
 		return;
 	int64_t a = from, b = std::min(timeAt(ev->position().x()), e.liveEdge());
@@ -526,48 +557,97 @@ void TimelineView::mouseReleaseEvent(QMouseEvent *ev)
 	update();
 }
 
+// Moves the footage in the block to where it was dropped.
+void TimelineView::dropBlock(double x)
+{
+	Engine &e = Engine::get();
+	const double scale = double(pageLength_) / cameras().width();
+	int64_t by = int64_t((x - carryX_) * scale);
+	const int64_t start = std::max(block_.start, e.playhead());
+	by = std::max(by, e.lockedUntil() + 100 * MS - start); // dropped too early: as early as it can
+	if (!e.moveBlock(block_, by))
+		emit refused(tr("That part can't be moved. It is too short, or it has just gone out."));
+	update();
+}
+
+void TimelineView::cameraMenu(QContextMenuEvent *ev)
+{
+	Engine &e = Engine::get();
+	QMenu menu(this);
+	Block b{};
+	const bool on = blockAt(ev->pos().x(), b);
+	const int64_t t = timeAt(ev->pos().x()), cut = cutNear(ev->pos().x());
+	QAction *split = menu.addAction(tr("Split here"));
+	split->setEnabled(on && cut == NONE && t > e.lockedUntil());
+	QAction *remove = menu.addAction(tr("Remove this cut"));
+	remove->setEnabled(cut != NONE);
+	std::vector<std::pair<QAction *, int>> others;
+	if (on) {
+		menu.addSeparator();
+		for (auto &k : e.tracks())
+			if (k.id != b.track)
+				others.push_back({menu.addAction(tr("Then go back and show %1's side of this")
+									 .arg(QString::fromStdString(k.name))),
+						  k.id});
+	}
+	QAction *picked = menu.exec(ev->globalPos());
+	if (!picked)
+		return;
+	if (picked == split) {
+		Cut same;
+		same.track = b.track;
+		if (!e.edl().addCut(t, same, e.lockedUntil()))
+			emit refused(tr("Too late to change that part, it is already going out."));
+	} else if (picked == remove) {
+		if (!e.edl().removeCut(cut, e.lockedUntil()))
+			emit refused(tr("Too late to remove that cut, it is already going out."));
+	}
+	for (auto &[action, track] : others)
+		if (picked == action && e.addFootage(track, b.start, b.end, std::max(b.end, e.lockedUntil() + 100 * MS)) < 0)
+			emit refused(tr("That part can't be shown again. It is too short, or it has just gone out."));
+	update();
+}
+
 void TimelineView::contextMenuEvent(QContextMenuEvent *ev)
 {
 	Engine &e = Engine::get();
 	if (!e.running() || ev->pos().x() < cameras().left())
 		return;
-	QMenu menu(this);
-	if (!onCameras(ev->pos().y())) {
-		const auto clips = drawnClips();
-		const Drawn *d = hit(clips, ev->pos());
-		if (!d)
-			return;
-		const bool video = d->clip.lane == Lane::Video, playing = d->clip.started && !d->clip.done;
-		QAction *remove = menu.addAction(video ? playing ? tr("Stop this video") : tr("Remove this video")
-						 : playing ? tr("Stop this sound")
-							   : tr("Remove this sound"));
-		QAction *keep = video && d->clip.hasSound ? menu.addAction(tr("Keep live sound on under it")) : nullptr;
-		if (keep) {
-			keep->setCheckable(true);
-			keep->setChecked(d->clip.keepLive);
-		}
-		QMenu *loudness = menu.addMenu(tr("Volume"));
-		for (int percent : {25, 50, 75, 100, 150, 200}) {
-			QAction *a = loudness->addAction(QString("%1%").arg(percent));
-			a->setData(percent);
-			a->setCheckable(true);
-			a->setChecked(int(d->clip.volume * 100 + 0.5f) == percent);
-		}
-		QAction *picked = menu.exec(ev->globalPos());
-		if (picked == remove)
-			e.clips().remove(d->clip.id);
-		else if (picked && picked == keep)
-			e.clips().setKeepLive(d->clip.id, keep->isChecked());
-		else if (picked)
-			e.clips().setVolume(d->clip.id, picked->data().toFloat() / 100);
-		update();
+	const auto clips = drawnClips();
+	const Drawn *d = hit(clips, ev->pos());
+	if (!d) {
+		if (onCameras(ev->pos().y()))
+			cameraMenu(ev);
 		return;
 	}
-	const int64_t cut = cutNear(ev->pos().x());
-	QAction *remove = menu.addAction(tr("Remove this cut"));
-	remove->setEnabled(cut != NONE);
-	if (menu.exec(ev->globalPos()) == remove && !e.edl().removeCut(cut, e.lockedUntil()))
-		emit refused(tr("Too late to remove that cut, it is already going out."));
+	QMenu menu(this);
+	const bool video = d->clip.lane == Lane::Video || d->clip.footage, playing = d->clip.started && !d->clip.done;
+	QAction *remove = menu.addAction(video ? playing ? tr("Stop this video") : tr("Remove this video")
+					 : playing ? tr("Stop this sound")
+						   : tr("Remove this sound"));
+	QAction *keep = video && d->clip.hasSound ? menu.addAction(tr("Keep live sound on under it")) : nullptr;
+	if (keep) {
+		keep->setCheckable(true);
+		keep->setChecked(d->clip.keepLive);
+	}
+	QAction *back = d->clip.footage && d->clip.footage->moved && !d->clip.started ? menu.addAction(tr("Put it back where it was")) : nullptr;
+	QMenu *loudness = menu.addMenu(tr("Volume"));
+	for (int percent : {25, 50, 75, 100, 150, 200}) {
+		QAction *a = loudness->addAction(QString("%1%").arg(percent));
+		a->setData(percent);
+		a->setCheckable(true);
+		a->setChecked(int(d->clip.volume * 100 + 0.5f) == percent);
+	}
+	QAction *picked = menu.exec(ev->globalPos());
+	if (picked == remove)
+		e.clips().remove(d->clip.id);
+	else if (picked && picked == back) {
+		if (!e.putBack(d->clip.id))
+			emit refused(tr("Its old place is already going out, so it can't go back."));
+	} else if (picked && picked == keep)
+		e.clips().setKeepLive(d->clip.id, keep->isChecked());
+	else if (picked)
+		e.clips().setVolume(d->clip.id, picked->data().toFloat() / 100);
 	update();
 }
 

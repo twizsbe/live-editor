@@ -32,20 +32,20 @@ void ClipRow::settle()
 	}
 }
 
-int ClipRow::add(const std::string &path, Lane lane, int64_t start, uint32_t rate, int64_t lockedUntil)
+int ClipRow::add(const Media &media, Lane lane, int64_t start, uint32_t rate, int64_t lockedUntil)
 {
-	auto sound = std::make_unique<Music>(path, rate, false);
-	const bool heard = sound->ok(), seen = hasVideo(path);
-	if (!(lane == Lane::Video ? seen : heard) || start <= lockedUntil)
+	auto sound = std::make_unique<Music>(media, rate, false);
+	const bool heard = sound->ok(), seen = media.footage || hasVideo(media.path);
+	if (!(lane == Lane::Video || lane == Lane::Footage ? seen : heard) || start <= lockedUntil)
 		return -1;
 	int64_t full = sound->length();
 	if (!heard)
-		full = VideoReader(path, 16, 16).length();
+		full = VideoReader(media, 16, 16).length();
 	if (full <= 0) // not stated: plays to its end, whenever that is
 		full = int64_t(3600) * 1000000000;
 	Lock l(mutex_);
 	const int id = nextId_++;
-	clips_.push_back({{id, lane, path, start, start + full, full, 1.0f, false, false, seen, heard, false}, start + full, 1.0f, std::move(sound)});
+	clips_.push_back({{id, lane, media.path, start, start + full, full, 1.0f, false, false, seen, heard, false, media.footage}, start + full, 1.0f, std::move(sound)});
 	settle();
 	return id;
 }
@@ -58,7 +58,7 @@ bool ClipRow::move(int id, Lane lane, int64_t start, int64_t lockedUntil)
 		return false;
 	c->wantedEnd += start - c->info.start;
 	c->info.start = start;
-	if (lane == Lane::Video ? c->info.hasPicture : c->info.hasSound)
+	if (!c->info.footage && (lane == Lane::Video ? c->info.hasPicture : c->info.hasSound))
 		c->info.lane = lane;
 	settle();
 	return true;
@@ -89,26 +89,61 @@ void ClipRow::setKeepLive(int id, bool keep)
 		c->info.keepLive = keep;
 }
 
+bool ClipRow::replaced(Lane by, int64_t t) const
+{
+	for (auto &c : clips_)
+		if (c.info.lane == by && c.info.hasSound && !c.info.keepLive && c.info.start <= t && t < c.info.end)
+			return true;
+	return false;
+}
+
 float ClipRow::liveShare(int64_t t) const
 {
 	Lock l(mutex_);
-	for (auto &c : clips_)
-		if (c.info.lane == Lane::Video && c.info.hasSound && !c.info.keepLive && c.info.start <= t && t < c.info.end)
-			return 0;
-	return 1;
+	return replaced(Lane::Video, t) || replaced(Lane::Footage, t) ? 0.0f : 1.0f;
 }
 
-bool ClipRow::videoAt(int64_t t, int64_t soon, ClipInfo &out) const
+float ClipRow::footageShare(int64_t t) const
 {
 	Lock l(mutex_);
-	bool found = false;
+	return replaced(Lane::Video, t) ? 0.0f : 1.0f;
+}
+
+const ClipRow::Clip *ClipRow::covering(int64_t t) const
+{
+	const Clip *found = nullptr;
 	for (auto &c : clips_)
-		if (c.info.lane == Lane::Video && c.info.start <= soon && t < c.info.end &&
-		    (!found || c.info.start < out.start)) {
-			out = c.info;
-			found = true;
-		}
+		if ((c.info.lane == Lane::Video || (c.info.lane == Lane::Footage && !found)) && c.info.start <= t && t < c.info.end)
+			found = &c;
 	return found;
+}
+
+bool ClipRow::videoAt(int64_t t, ClipInfo &out) const
+{
+	Lock l(mutex_);
+	const Clip *c = covering(t);
+	if (c)
+		out = c->info;
+	return c;
+}
+
+bool ClipRow::videoAfter(int64_t t, int64_t until, ClipInfo &out, int64_t &from) const
+{
+	Lock l(mutex_);
+	const Clip *now = covering(t), *best = nullptr;
+	for (auto &c : clips_)
+		for (int64_t at : {c.info.start, c.info.end}) {
+			if (at <= t || at > until || (best && at >= from))
+				continue;
+			const Clip *then = covering(at);
+			if (then && then != now) {
+				best = then;
+				from = at;
+			}
+		}
+	if (best)
+		out = best->info;
+	return best;
 }
 
 bool ClipRow::remove(int id)
@@ -147,7 +182,7 @@ int64_t ClipRow::musicEnd() const
 	return end;
 }
 
-bool ClipRow::mixInto(int64_t t, float *const *out, size_t frames, uint32_t rate, const float (&volume)[3])
+bool ClipRow::mixInto(int64_t t, float *const *out, size_t frames, uint32_t rate, const float (&volume)[4])
 {
 	Lock l(mutex_);
 	const int64_t blockEnd = t + (int64_t)frames * 1000000000 / rate;
@@ -156,7 +191,8 @@ bool ClipRow::mixInto(int64_t t, float *const *out, size_t frames, uint32_t rate
 		if (c.info.done || c.info.start >= blockEnd)
 			continue;
 		size_t skip = 0;
-		const float v = c.info.volume * volume[(int)c.info.lane];
+		const bool covered = c.info.lane == Lane::Footage && replaced(Lane::Video, t);
+		const float v = covered ? 0.0f : c.info.volume * volume[(int)c.info.lane];
 		if (!c.info.started) {
 			if (c.info.start > t)
 				skip = (size_t)((c.info.start - t) * rate / 1000000000);
@@ -169,7 +205,7 @@ bool ClipRow::mixInto(int64_t t, float *const *out, size_t frames, uint32_t rate
 		c.sound->mixInto(at, frames - skip, c.playedVolume, last ? 0.0f : v);
 		c.playedVolume = v;
 		song = song || c.info.lane == Lane::Music;
-		if (last || (c.sound->finished() && c.info.lane != Lane::Video)) {
+		if (last || (c.sound->finished() && c.info.lane != Lane::Video && c.info.lane != Lane::Footage)) {
 			c.info.done = true;
 			c.info.end = std::min(c.info.end, blockEnd);
 			c.sound.reset();

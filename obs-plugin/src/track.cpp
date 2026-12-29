@@ -341,18 +341,25 @@ void Track::onPacket(const encoder_packet *p)
 // ---------------------------------------------------------------------------
 // Decoding: stays DECODE_AHEAD in front of the playback position.
 
+std::vector<uint8_t> Track::extraData() const
+{
+	uint8_t *extra = nullptr;
+	size_t size = 0;
+	if (!obs_encoder_get_extra_data(encoder_, &extra, &size))
+		return {};
+	return {extra, extra + size};
+}
+
 AVCodecContext *Track::newDecoder() const
 {
 	const AVCodec *c = avcodec_find_decoder(AV_CODEC_ID_H264);
 	if (!c)
 		return nullptr;
 	AVCodecContext *codec = avcodec_alloc_context3(c);
-	uint8_t *extra = nullptr;
-	size_t size = 0;
-	if (obs_encoder_get_extra_data(encoder_, &extra, &size) && size) {
-		codec->extradata = (uint8_t *)av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
-		memcpy(codec->extradata, extra, size);
-		codec->extradata_size = (int)size;
+	if (const auto extra = extraData(); !extra.empty()) {
+		codec->extradata = (uint8_t *)av_mallocz(extra.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+		memcpy(codec->extradata, extra.data(), extra.size());
+		codec->extradata_size = (int)extra.size();
 	}
 	codec->thread_count = 2;
 	codec->thread_type = FF_THREAD_SLICE;

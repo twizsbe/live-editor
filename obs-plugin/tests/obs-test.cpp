@@ -245,7 +245,7 @@ static void checkClips(const char *song, const char *effect)
 	for (size_t i = 0; i < sound.size(); i += 480) {
 		float *out[2] = {&sound[i], &other[i]};
 		const int64_t t = (int64_t)i * SEC / RATE;
-		songs = songs && row.mixInto(t, out, 480, RATE, {1, 1, 0.5f}) == (t >= SEC && t < 5 * SEC);
+		songs = songs && row.mixInto(t, out, 480, RATE, {1, 1, 0.5f, 1}) == (t >= SEC && t < 5 * SEC);
 	}
 	const double full = 8000 / 32768.;
 	auto at = [&](double s, double hz) { return std::abs(tone((size_t)(s * RATE), hz)) / full; };
@@ -656,6 +656,82 @@ static void checkVideos(Engine &e, const video_scale_info &conv)
 	CHECK(beeps >= 8 && bad == 0, "its sound replaces live sound, or plays with it if asked to (%d beeps, %d wrong)", beeps, bad);
 }
 
+// Moves a second and a half of the phone 2.5 s later, while the edit runs on.
+static void checkFootage(Engine &e, const video_scale_info &conv)
+{
+	const int64_t by = 2500 * MS, c1 = t0 + (e.playhead() + 1200 * MS - t0) / FRAME * FRAME, c2 = c1 + 45 * FRAME;
+	auto phone = [&] {
+		for (auto &b : e.edl().blocks(c1 - SEC, c2 + SEC))
+			if (b.track == PHONE)
+				return b;
+		return Block{0, 0, -1, false};
+	};
+	Cut cut;
+	cut.track = PHONE;
+	CHECK(e.edl().setRange(c1, c2, cut, e.lockedUntil()) && phone().start == c1 && phone().end == c2, "put the phone on for 1.5 s");
+	CHECK(e.moveBlock(phone(), by) && phone().track < 0, "drag it away: the other camera fills its place");
+	CHECK(e.putBack(e.clips().list().back().id) && phone().start == c1 && phone().end == c2, "put it back where it was");
+	CHECK(e.moveBlock(phone(), by), "and drag it away again");
+	CHECK(e.addFootage(PHONE, e.playhead() - 60 * SEC, e.playhead(), e.liveEdge()) < 0, "footage no longer in memory is refused");
+	Review *r = e.review();
+	const ClipInfo moved = e.clips().list().back();
+	SmallPicturePtr seen;
+	for (int i = 0; i < 100 && !seen; i++) {
+		r->lookAtFile(1001, c1 + by + SEC / 2, moved.media(), moved.start);
+		os_sleep_ms(5);
+		seen = r->seen(1001, c1 + by + SEC / 2);
+	}
+	CHECK(seen && std::llabs(t0 + numberIn(seen->bgrx, seen->width, seen->height) * FRAME - c1 - SEC / 2) <= FRAME,
+	      "the big preview shows it in its new place");
+
+	shots.clear();
+	{
+		std::lock_guard<std::mutex> l(soundMutex);
+		sound.clear();
+	}
+	const uint32_t laggedBefore = obs_get_lagged_frames();
+	obs_add_raw_video_callback(&conv, onVideo, nullptr);
+	audio_output_connect(obs_get_audio(), 0, nullptr, onAudio, nullptr);
+	while (e.playhead() < c2 + by + SEC)
+		os_sleep_ms(20);
+	obs_remove_raw_video_callback(onVideo, nullptr);
+	audio_output_disconnect(obs_get_audio(), 0, onAudio, nullptr);
+
+	size_t judged = 0, wrong = 0;
+	for (auto &s : shots) {
+		const int64_t t = s.ts - e.delay();
+		if (std::llabs(t - c1 - by) < 2 * FRAME || std::llabs(t - c2 - by) < 2 * FRAME)
+			continue;
+		const bool there = t > c1 + by && t < c2 + by;
+		judged++;
+		const bool bad = std::llabs(t0 + s.number * FRAME - (there ? t - by : t)) > FRAME || (there ? s.blue < 0.9 : s.blue > 0.1);
+		wrong += bad;
+		if (bad && wrong < 5)
+			printf("  wrong at %.2f s: %.0f%% phone, %.0f ms off\n", (t - c1) / 1e9, s.blue * 100,
+			       (t0 + s.number * FRAME - t) / 1e6);
+	}
+	CHECK(judged > 100 && wrong <= 2 * (obs_get_lagged_frames() - laggedBefore),
+	      "moved footage goes out in its new place, to the picture (%zu pictures, %zu wrong)", judged, wrong);
+
+	std::lock_guard<std::mutex> l(soundMutex);
+	int beeps = 0, bad = 0;
+	for (int64_t half = 2 * ((c1 - t0) / SEC); half * SEC / 2 + t0 < c2 + by + SEC; half++) {
+		const int64_t t = t0 + half * SEC / 2, at = (int64_t)llrint((double)(t + e.delay() - soundStart) * RATE / 1e9) + 1000;
+		if (at < 0 || at + 480 > (int64_t)sound.size() || std::llabs(t - c1 - by) < 150 * MS || std::llabs(t - c2 - by) < 150 * MS)
+			continue;
+		const bool there = t > c1 + by && t < c2 + by, whole = half % 2 == 0;
+		const double home = whole && !there, away = !whole && there;
+		auto level = [&](int v) { return std::abs(tone((size_t)at, TONE[v])) / LOUD[v]; };
+		beeps++;
+		const bool off = std::fabs(level(HOME) - home) > 0.05 || std::fabs(level(PHONE) - away) > 0.05 ||
+				 std::fabs(level(GLOBAL_MIC) - std::max(home, away)) > 0.05;
+		bad += off;
+		if (off)
+			printf("  sound at %.2f s: home %.2f phone %.2f mic %.2f\n", (t - c1) / 1e9, level(HOME), level(PHONE), level(GLOBAL_MIC));
+	}
+	CHECK(beeps >= 6 && bad == 0, "its own sound comes along and replaces live sound (%d moments, %d wrong)", beeps, bad);
+}
+
 static std::string dataDir(const std::string &prefix, const std::string &module)
 {
 	for (const std::string &dir : {prefix + "/share/obs/obs-modules/core/" + module, prefix + "/core/" + module + "/data"})
@@ -808,6 +884,7 @@ int main(int argc, char **argv)
 		lagged = obs_get_lagged_frames() - laggedBefore;
 		checkRun(started, e.delay(), c1, c2, c3, c4, c5, c6, clip);
 		checkVideos(e, conv);
+		checkFootage(e, conv);
 		e.stop();
 		os_sleep_ms(300);
 	}

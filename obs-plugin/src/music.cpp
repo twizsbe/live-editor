@@ -9,9 +9,14 @@ extern "C" {
 
 namespace tl {
 
-Music::Music(std::string path, uint32_t rate, bool loop) : rate_(rate), loop_(loop)
+Music::Music(const Media &media, uint32_t rate, bool loop) : footage_(media.footage), rate_(rate), loop_(loop)
 {
-	if (avformat_open_input(&format_, path.c_str(), nullptr, nullptr) < 0)
+	if (footage_) {
+		length_ = footage_->length;
+		ok_ = true;
+		return;
+	}
+	if (avformat_open_input(&format_, media.path.c_str(), nullptr, nullptr) < 0)
 		return;
 	if (avformat_find_stream_info(format_, nullptr) < 0)
 		return;
@@ -49,6 +54,10 @@ void Music::skipTo(int64_t ns)
 {
 	if (!ok_ || ns <= 0)
 		return;
+	if (footage_) {
+		readPos_ = std::min<size_t>(footage_->sound[0].size(), size_t(ns * rate_ / 1000000000));
+		return;
+	}
 	const AVStream *s = format_->streams[stream_];
 	const int64_t first = s->start_time != AV_NOPTS_VALUE ? s->start_time : 0;
 	skipTo_ = ns;
@@ -110,14 +119,15 @@ bool Music::decodeMore()
 
 void Music::mixInto(float *const *out, size_t frames, float from, float to)
 {
-	while (ok_ && ready_[0].size() - readPos_ < frames)
+	const auto &sound = footage_ ? footage_->sound : ready_;
+	while (!footage_ && ok_ && ready_[0].size() - readPos_ < frames)
 		ok_ = decodeMore();
-	const size_t n = std::min(frames, ready_[0].size() - readPos_);
+	const size_t n = std::min(frames, sound[0].size() - readPos_);
 	for (int ch = 0; ch < 2; ch++)
 		for (size_t i = 0; i < n; i++)
-			out[ch][i] += ready_[ch][readPos_ + i] * (from + (to - from) * float(i) / float(frames));
+			out[ch][i] += sound[ch][readPos_ + i] * (from + (to - from) * float(i) / float(frames));
 	readPos_ += n;
-	if (readPos_ > rate_) {
+	if (!footage_ && readPos_ > rate_) {
 		for (auto &r : ready_)
 			r.erase(r.begin(), r.begin() + (long)readPos_);
 		readPos_ = 0;

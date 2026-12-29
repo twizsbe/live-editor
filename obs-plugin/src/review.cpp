@@ -203,13 +203,14 @@ void Review::mixClips(int64_t t, float *const *out, size_t frames, uint32_t rate
 		if (it != clipSounds_.end() && it->second.start == c.start && std::llabs(it->second.next - t) < 5 * MS) {
 			p = std::move(it->second);
 		} else {
-			p.sound = std::make_unique<Music>(c.path, rate, false);
+			p.sound = std::make_unique<Music>(c.media(), rate, false);
 			p.start = c.start;
 			p.sound->skipTo(t - c.start);
 		}
 		const size_t skip = c.start > t ? (size_t)((c.start - t) * rate / SEC) : 0;
 		float *at[2] = {out[0] + skip, out[1] + skip};
-		const float v = c.volume * host_.volume(c.lane);
+		const float share = c.lane == Lane::Footage ? host_.clips->footageShare(t) : 1.0f;
+		const float v = share * c.volume * host_.volume(c.lane);
 		p.sound->mixInto(at, frames - skip, v, c.end <= end ? 0.0f : v);
 		p.next = end;
 		still[c.id] = std::move(p);
@@ -225,7 +226,7 @@ void Review::look(int track, int64_t t)
 	lookAtFile(track, t, "", 0);
 }
 
-void Review::lookAtFile(int track, int64_t t, const std::string &path, int64_t start)
+void Review::lookAtFile(int track, int64_t t, const Media &media, int64_t start)
 {
 	{
 		std::lock_guard<std::mutex> l(mutex_);
@@ -234,7 +235,7 @@ void Review::lookAtFile(int track, int64_t t, const std::string &path, int64_t s
 		wantTrack_ = track;
 		wantTime_ = t;
 		wantStart_ = start;
-		wantFile_ = path;
+		wantFile_ = media;
 		wanted_ = true;
 	}
 	wake_.notify_all();
@@ -246,11 +247,11 @@ SmallPicturePtr Review::seen(int track, int64_t t) const
 	return seen_ && seenTrack_ == track && std::llabs(seen_->ts - t) < 150 * MS ? seen_ : nullptr;
 }
 
-SmallPicturePtr Review::fromFile(const std::string &path, int64_t start, int64_t t)
+SmallPicturePtr Review::fromFile(const Media &media, int64_t start, int64_t t)
 {
-	if (!file_ || filePath_ != path) {
-		file_ = std::make_unique<VideoReader>(path, WIDTH, WIDTH * 9 / 16);
-		filePath_ = path;
+	if (!file_ || fileOpen_.path != media.path || fileOpen_.footage != media.footage) {
+		file_ = std::make_unique<VideoReader>(media, WIDTH, WIDTH * 9 / 16);
+		fileOpen_ = media;
 	}
 	FilePicture p;
 	if (!file_->at(t - start, p))
@@ -321,11 +322,11 @@ void Review::pictureLoop()
 		wanted_ = false;
 		const int want = wantTrack_, coming = nextTrack_;
 		const int64_t t = wantTime_, cut = nextCut_;
-		if (!wantFile_.empty()) {
-			const std::string path = wantFile_;
+		if (!wantFile_.path.empty()) {
+			const Media media = wantFile_;
 			const int64_t start = wantStart_;
 			l.unlock();
-			SmallPicturePtr pic = fromFile(path, start, t);
+			SmallPicturePtr pic = fromFile(media, start, t);
 			if (coming >= 0 && coming != want)
 				decode(next_, coming, cut, 3);
 			l.lock();

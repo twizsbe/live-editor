@@ -1,6 +1,7 @@
 // One recorded scene: captures it while it is off air, holds the recording for
 // the length of the delay, and plays it back late.
 #pragma once
+#include "footage.hpp"
 #include "pcm-ring.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -23,13 +24,6 @@ struct TrackSettings {
 	int64_t delay = 0;
 	// Called on the audio thread each time OBS has the sound of this scene.
 	std::function<void(int id)> onAudioTick;
-};
-
-// One compressed picture.
-struct Packet {
-	std::shared_ptr<const std::vector<uint8_t>> data;
-	int64_t ts;
-	bool key;
 };
 
 class Track {
@@ -55,6 +49,7 @@ public:
 	// The packets after `after` up to t; from the keyframe before t if `after`
 	// is NONE. For looking at any moment that is still to go out.
 	std::vector<Packet> packets(int64_t after, int64_t t) const;
+	std::vector<uint8_t> extraData() const;
 	AVCodecContext *newDecoder() const; // the caller frees it; null = failed
 
 	// Callbacks from OBS.

@@ -57,6 +57,14 @@ public:
 	bool setMusic(const std::string &path); // loops under everything; empty path = none
 	ClipRow &clips() { return clips_; }
 	int addClip(const std::string &path, Lane lane, int64_t start); // -1 = refused
+	// Takes what `track` recorded in [from, to) and has it go out from
+	// `start`. The cameras' own order isn't changed. -1 = refused.
+	int addFootage(int track, int64_t from, int64_t to, int64_t start, bool moved = false);
+	// Moves a block of the cameras' track by `by`; another camera fills the
+	// place it leaves. A part that has gone out stays.
+	bool moveBlock(const Block &block, int64_t by);
+	// Undoes that; false = its old place is already going out.
+	bool putBack(int clip);
 	// What a scene shows now, or showed at moment t.
 	SmallPicturePtr livePicture(int track) const;
 	SmallPicturePtr pictureAt(int track, int64_t t) const;
@@ -121,13 +129,13 @@ private:
 	std::mutex musicMutex_;
 	std::unique_ptr<Music> music_;
 	ClipRow clips_;
-	std::atomic<float> volume_[3] = {1.0f, 0.5f, 0.5f}; // by Lane
+	std::atomic<float> volume_[4] = {1.0f, 0.5f, 0.5f, 1.0f}; // by Lane
 	ClipSaver saver_;
 
 	// The video covering the cameras. Graphics thread only.
 	struct Video {
 		int id;
-		int64_t start;
+		int64_t start, from; // `from`: first moment it is on screen
 		std::unique_ptr<VideoPlayer> player;
 		FilePicture picture;
 		gs_texture_t *texture = nullptr;

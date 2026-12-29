@@ -31,9 +31,32 @@ bool hasVideo(const std::string &path)
 	return yes;
 }
 
-VideoReader::VideoReader(const std::string &path, int width, int height) : maxWidth_(width), maxHeight_(height)
+bool VideoReader::openFootage()
 {
-	if (avformat_open_input(&format_, path.c_str(), nullptr, nullptr) < 0 ||
+	const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+	if (!codec || footage_->packets.empty())
+		return false;
+	codec_ = avcodec_alloc_context3(codec);
+	const auto &extra = footage_->extra;
+	codec_->extradata = (uint8_t *)av_mallocz(extra.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+	std::copy(extra.begin(), extra.end(), codec_->extradata);
+	codec_->extradata_size = (int)extra.size();
+	codec_->thread_count = 4;
+	length_ = footage_->length;
+	return avcodec_open2(codec_, codec, nullptr) >= 0;
+}
+
+VideoReader::VideoReader(const Media &media, int width, int height)
+	: footage_(media.footage), maxWidth_(width), maxHeight_(height)
+{
+	if (footage_) {
+		packet_ = av_packet_alloc();
+		frame_ = av_frame_alloc();
+		shown_ = av_frame_alloc();
+		ok_ = openFootage();
+		return;
+	}
+	if (avformat_open_input(&format_, media.path.c_str(), nullptr, nullptr) < 0 ||
 	    avformat_find_stream_info(format_, nullptr) < 0)
 		return;
 	const AVCodec *codec = nullptr;
@@ -80,6 +103,17 @@ static int64_t startOf(const AVStream *s)
 
 void VideoReader::seek(int64_t t)
 {
+	if (footage_) {
+		const auto &all = footage_->packets;
+		nextPacket_ = 0;
+		for (size_t i = 0; i < all.size() && all[i].ts - footage_->from <= t; i++)
+			if (all[i].key)
+				nextPacket_ = i;
+		avcodec_flush_buffers(codec_);
+		shownTs_ = INT64_MIN;
+		waiting_ = false;
+		return;
+	}
 	const AVStream *s = format_->streams[stream_];
 	av_seek_frame(format_, stream_, startOf(s) + av_rescale_q(t, {1, (int)SECOND}, s->time_base), AVSEEK_FLAG_BACKWARD);
 	avcodec_flush_buffers(codec_);
@@ -87,10 +121,33 @@ void VideoReader::seek(int64_t t)
 	waiting_ = false;
 }
 
+// Hands the decoder the next picture; false = there was no memory for it.
+bool VideoReader::sendFootage()
+{
+	if (nextPacket_ >= footage_->packets.size()) {
+		avcodec_send_packet(codec_, nullptr);
+		return true;
+	}
+	const Packet &p = footage_->packets[nextPacket_++];
+	if (av_new_packet(packet_, (int)p.data->size()) < 0)
+		return false;
+	std::copy(p.data->begin(), p.data->end(), packet_->data);
+	packet_->pts = packet_->dts = p.ts - footage_->from;
+	if (p.key)
+		packet_->flags |= AV_PKT_FLAG_KEY;
+	avcodec_send_packet(codec_, packet_);
+	av_packet_unref(packet_);
+	return true;
+}
+
 bool VideoReader::decode()
 {
 	for (;;) {
 		const int got = avcodec_receive_frame(codec_, frame_);
+		if (got == 0 && footage_) {
+			ts_ = frame_->pts;
+			return true;
+		}
 		if (got == 0) {
 			const AVStream *s = format_->streams[stream_];
 			const int64_t pts = frame_->best_effort_timestamp;
@@ -100,6 +157,11 @@ bool VideoReader::decode()
 		}
 		if (got != AVERROR(EAGAIN))
 			return false;
+		if (footage_) {
+			if (!sendFootage())
+				return false;
+			continue;
+		}
 		int r;
 		while ((r = av_read_frame(format_, packet_)) >= 0 && packet_->stream_index != stream_)
 			av_packet_unref(packet_);
@@ -146,11 +208,12 @@ void VideoReader::convert(FilePicture &out)
 
 bool VideoReader::next(FilePicture &out)
 {
-	if (!ok_ || !decode())
+	if (!ok_ || (!waiting_ && !decode()))
 		return false;
+	waiting_ = false; // at() can have decoded one more than it showed
 	av_frame_unref(shown_);
 	av_frame_move_ref(shown_, frame_);
-	out.ts = ts_;
+	out.ts = shownTs_ = ts_;
 	convert(out);
 	return true;
 }
@@ -182,7 +245,10 @@ bool VideoReader::at(int64_t t, FilePicture &out)
 
 // ---------------------------------------------------------------------------
 
-VideoPlayer::VideoPlayer(std::string path) : thread_([this, path = std::move(path)] { run(path); }) {}
+VideoPlayer::VideoPlayer(Media media, int64_t start)
+	: thread_([this, media = std::move(media), start] { run(media, start); })
+{
+}
 
 VideoPlayer::~VideoPlayer()
 {
@@ -199,10 +265,11 @@ void VideoPlayer::quit()
 	wake_.notify_all();
 }
 
-void VideoPlayer::run(std::string path)
+void VideoPlayer::run(const Media &media, int64_t start)
 {
 	{
-		VideoReader file(path, 1920, 1080);
+		VideoReader file(media, 1920, 1080);
+		bool first = true;
 		FilePicture p;
 		std::unique_lock<std::mutex> l(mutex_);
 		while (!quit_) {
@@ -220,7 +287,8 @@ void VideoPlayer::run(std::string path)
 				spare_.pop_back();
 			}
 			l.unlock();
-			const bool got = file.next(p);
+			const bool got = first ? file.at(start, p) : file.next(p);
+			first = false;
 			l.lock();
 			if (!got)
 				break; // the last picture stays up

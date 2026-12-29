@@ -1,6 +1,7 @@
 // Plays one sound file, looped or once, as 48 kHz-style float audio. It knows nothing
 // about cuts, which is why a cut can never make it skip.
 #pragma once
+#include "footage.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -15,13 +16,13 @@ namespace tl {
 
 class Music {
 public:
-	Music(std::string path, uint32_t rate, bool loop);
+	Music(const Media &media, uint32_t rate, bool loop);
 	~Music();
 	Music(const Music &) = delete;
 	Music &operator=(const Music &) = delete;
 	bool ok() const { return ok_; }
 	// Nothing left to play.
-	bool finished() const { return !ok_ && ready_[0].size() == readPos_; }
+	bool finished() const { return footage_ ? readPos_ >= footage_->sound[0].size() : !ok_ && ready_[0].size() == readPos_; }
 	int64_t length() const { return length_; } // ns, as the file states it
 	// Start this far into the file. Before the first mixInto only.
 	void skipTo(int64_t ns);
@@ -32,6 +33,7 @@ public:
 private:
 	bool decodeMore();
 
+	const FootagePtr footage_; // its sound is ready to play
 	AVFormatContext *format_ = nullptr;
 	AVCodecContext *codec_ = nullptr;
 	SwrContext *swr_ = nullptr;

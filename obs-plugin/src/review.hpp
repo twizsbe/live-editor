@@ -51,7 +51,7 @@ public:
 	// Ask for the full-size picture of a track at t; it arrives a little later.
 	void look(int track, int64_t t);
 	// The same for a video on the timeline; `track` is any number for it.
-	void lookAtFile(int track, int64_t t, const std::string &path, int64_t start);
+	void lookAtFile(int track, int64_t t, const Media &media, int64_t start);
 	SmallPicturePtr seen(int track, int64_t t) const;
 	// The next cut, so the camera it goes to is ready in time. -1 = none.
 	void comingUp(int track, int64_t cut);
@@ -76,7 +76,7 @@ private:
 	// Decodes up to t, at most `most` pictures. True once it got there.
 	bool decode(Decoder &d, int track, int64_t t, size_t most);
 	static void close(Decoder &d);
-	SmallPicturePtr fromFile(const std::string &path, int64_t start, int64_t t);
+	SmallPicturePtr fromFile(const Media &media, int64_t start, int64_t t);
 
 	Host host_;
 	obs_source_t *speaker_;
@@ -92,12 +92,12 @@ private:
 	int64_t wantTime_ = 0, wantStart_ = 0;
 	int nextTrack_ = -1;
 	int64_t nextCut_ = 0;
-	std::string wantFile_; // empty = a camera
+	Media wantFile_{""}; // empty = a camera
 	bool wanted_ = false;
 	SmallPicturePtr seen_;
 
 	std::unique_ptr<VideoReader> file_; // picture thread only
-	std::string filePath_;
+	Media fileOpen_{""};
 	Decoder now_, next_; // picture thread only, as are these
 	AVPacket *packet_ = nullptr;
 	AVFrame *frame_ = nullptr;

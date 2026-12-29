@@ -1,5 +1,6 @@
-// Pictures from a video file on disk.
+// Pictures from a video file on disk, or from a camera's footage in memory.
 #pragma once
+#include "footage.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -27,7 +28,7 @@ struct FilePicture {
 class VideoReader {
 public:
 	// Pictures are made to fit in width x height.
-	VideoReader(const std::string &path, int width, int height);
+	VideoReader(const Media &media, int width, int height);
 	~VideoReader();
 	VideoReader(const VideoReader &) = delete;
 	VideoReader &operator=(const VideoReader &) = delete;
@@ -40,9 +41,13 @@ public:
 
 private:
 	bool decode(); // fills frame_
+	bool openFootage();
+	bool sendFootage();
 	void convert(FilePicture &out);
 	void seek(int64_t t);
 
+	const FootagePtr footage_;
+	size_t nextPacket_ = 0;
 	AVFormatContext *format_ = nullptr;
 	AVCodecContext *codec_ = nullptr;
 	SwsContext *sws_ = nullptr;
@@ -61,7 +66,8 @@ bool hasVideo(const std::string &path);
 // Plays a file for the stream, decoding ahead on its own thread.
 class VideoPlayer {
 public:
-	explicit VideoPlayer(std::string path);
+	// `start`: where in it the first picture is needed.
+	explicit VideoPlayer(Media media, int64_t start = 0);
 	~VideoPlayer();
 	VideoPlayer(const VideoPlayer &) = delete;
 	VideoPlayer &operator=(const VideoPlayer &) = delete;
@@ -71,7 +77,7 @@ public:
 	bool finished() const { return finished_; }
 
 private:
-	void run(std::string path);
+	void run(const Media &media, int64_t start);
 	std::mutex mutex_;
 	std::condition_variable wake_;
 	std::deque<FilePicture> ready_;
