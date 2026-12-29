@@ -8,6 +8,8 @@
 #include "previews.hpp"
 #include "review.hpp"
 #include "track.hpp"
+#include "clip-saver.hpp"
+#include "video-file.hpp"
 #include <functional>
 #include <memory>
 #include <vector>
@@ -63,8 +65,11 @@ public:
 	int64_t startedAt() const { return startedAt_; }
 	// Sources outside the scenes (mic, desktop) that are delayed as well.
 	std::vector<std::string> soundEverywhere() const;
-	void setMusicVolume(float v) { musicVolume_ = v; }
-	void setEffectsVolume(float v) { effectsVolume_ = v; }
+	void setVolume(Lane lane, float v) { volume_[(int)lane] = v; }
+	// Saves the last `length` of what viewers got. Returns its real length, 0
+	// if that failed.
+	int64_t saveClip(const std::string &path, int64_t length) { return saver_.save(path, length); }
+	size_t clipBytes() const { return saver_.bytes(); }
 
 	// The second playhead, for the editor's eyes and ears only. While it is
 	// audible, recordings of the device it is heard on are left out of the
@@ -116,8 +121,22 @@ private:
 	std::mutex musicMutex_;
 	std::unique_ptr<Music> music_;
 	ClipRow clips_;
-	std::atomic<float> musicVolume_{0.5f};
-	std::atomic<float> effectsVolume_{0.5f};
+	std::atomic<float> volume_[3] = {1.0f, 0.5f, 0.5f}; // by Lane
+	ClipSaver saver_;
+
+	// The video covering the cameras. Graphics thread only.
+	struct Video {
+		int id;
+		int64_t start;
+		std::unique_ptr<VideoPlayer> player;
+		FilePicture picture;
+		gs_texture_t *texture = nullptr;
+	};
+	void tickVideo(int64_t t);
+	void renderVideo(uint32_t cx, uint32_t cy);
+	std::vector<Video> videos_; // ones on air or coming up
+	std::vector<std::unique_ptr<VideoPlayer>> closing_;
+	int videoOnAir_ = -1;
 	float loopVolume_ = 0; // as last played; mixer thread only
 
 	std::mutex clickMutex_;

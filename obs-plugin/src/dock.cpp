@@ -4,6 +4,7 @@
 #include "timeline-view.hpp"
 #include "widgets.hpp"
 #include <QComboBox>
+#include <QDateTime>
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QFileDialog>
@@ -26,7 +27,8 @@
 
 namespace tl {
 
-constexpr int SOUNDS = 180; // width of each box of sounds
+constexpr int BOX = 150; // width of each box of files
+constexpr int64_t CLIP = 30 * SEC;
 
 Dock::Dock(QWidget *parent) : QWidget(parent)
 {
@@ -90,6 +92,10 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	loudness_->setFixedWidth(80);
 	loudness_->setToolTip(tr("How loud you hear it. Viewers are not affected."));
 	tools->addWidget(loudness_);
+	auto *clip = new QPushButton(tr("Clip"));
+	clip->setObjectName("timelineClip");
+	clip->setToolTip(tr("Save the last 30 seconds viewers saw, up to the red line, and put it with your videos"));
+	tools->addWidget(clip);
 	tools->addSpacing(16);
 	tools->addWidget(new QLabel(tr("New cuts:")));
 	transitions_ = new QComboBox;
@@ -123,6 +129,7 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	middle->addLayout(pictures);
 	middle->addStretch(1);
 	top->addLayout(middle, 1);
+	videos_ = addSoundBox(top, Lane::Video, tr("Videos"));
 	songs_ = addSoundBox(top, Lane::Music, tr("Songs"));
 	effects_ = addSoundBox(top, Lane::Effects, tr("Sound effects"));
 	v->addLayout(top, 11);
@@ -135,6 +142,7 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	connect(scenes_, &QListWidget::itemChanged, this, &Dock::rememberTicks);
 	connect(scenes_->model(), &QAbstractItemModel::rowsMoved, this, &Dock::rememberTicks);
 	connect(play_, &QPushButton::clicked, this, &Dock::playOrPause);
+	connect(clip, &QPushButton::clicked, this, &Dock::saveClip);
 	connect(monitor_, &PictureBox::clicked, this, &Dock::playOrPause);
 	for (QWidget *w : {static_cast<QWidget *>(this), static_cast<QWidget *>(monitor_)})
 		connect(new QShortcut(Qt::Key_Space, w, nullptr, nullptr, Qt::WidgetWithChildrenShortcut),
@@ -156,19 +164,21 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	connect(transitions_, &QComboBox::currentIndexChanged, this, [this] { applyTransition(); });
 	connect(fadeMs_, &QSpinBox::valueChanged, this, [this] { applyTransition(); });
 	// Squared: even steps on the slider sound like even steps.
-	connect(view_->musicVolume, &QSlider::valueChanged, this,
-		[](int v) { Engine::get().setMusicVolume(float(v) / 100 * float(v) / 100); });
-	connect(view_->effectsVolume, &QSlider::valueChanged, this,
-		[](int v) { Engine::get().setEffectsVolume(float(v) / 100 * float(v) / 100); });
-	Engine::get().setMusicVolume(0.25f);
-	Engine::get().setEffectsVolume(0.25f);
+	auto volume = [this](QSlider *s, Lane lane) {
+		auto set = [lane](int v) { Engine::get().setVolume(lane, float(v) / 100 * float(v) / 100); };
+		connect(s, &QSlider::valueChanged, this, set);
+		set(s->value());
+	};
+	volume(view_->videoVolume, Lane::Video);
+	volume(view_->musicVolume, Lane::Music);
+	volume(view_->effectsVolume, Lane::Effects);
 	connect(&timer_, &QTimer::timeout, this, &Dock::tick);
 	refreshTransitions();
 	showRunning(false);
 }
 
 // Without this, a file dropped beside the tracks would go to OBS, which adds
-// it to the current scene. It goes into the box of sounds instead.
+// it to the current scene. It goes into one of the boxes instead.
 void Dock::dragEnterEvent(QDragEnterEvent *ev)
 {
 	if (ev->mimeData()->hasUrls()) {
@@ -198,14 +208,15 @@ SoundBox *Dock::addSoundBox(QHBoxLayout *row, Lane lane, const QString &title)
 	head->addWidget(plus);
 	column->addLayout(head);
 	column->addWidget(box);
-	box->setFixedWidth(SOUNDS);
+	box->setFixedWidth(BOX);
 	box->setMinimumHeight(60);
 	box->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Ignored);
 	row->addLayout(column);
 	connect(plus, &QToolButton::clicked, this, [this, box] {
-		keep(QFileDialog::getOpenFileNames(this, tr("Add sounds"), {},
-						   tr("Sound (*.mp3 *.m4a *.aac *.wav *.flac *.ogg *.opus);;All files (*)")),
-		     box);
+		const QString types = box->lane == Lane::Video
+					      ? tr("Video (*.mp4 *.mov *.mkv *.webm *.avi *.m4v *.ts *.flv);;All files (*)")
+					      : tr("Sound (*.mp3 *.m4a *.aac *.wav *.flac *.ogg *.opus);;All files (*)");
+		keep(QFileDialog::getOpenFileNames(this, tr("Add files"), {}, types), box);
 	});
 	connect(box, &SoundBox::dropped, this, [this, box](const QStringList &files) { keep(files, box); });
 	connect(box, &SoundBox::changed, this, &Dock::save);
@@ -214,34 +225,66 @@ SoundBox *Dock::addSoundBox(QHBoxLayout *row, Lane lane, const QString &title)
 	return box;
 }
 
-// Adds files to a box of sounds; without one, short sounds are effects and
-// long ones are songs.
+// Adds files to a box; without one, videos go with the videos, short sounds
+// are effects and long ones are songs.
 void Dock::keep(const QStringList &files, SoundBox *box)
 {
 	int added = 0;
 	QStringList bad;
 	for (const QString &path : files) {
-		const Music sound(path.toStdString(), 48000, false);
-		if (!sound.ok()) {
-			bad << QFileInfo(path).fileName();
-			continue;
+		SoundBox *to = box;
+		const bool video = (!box || box == videos_) && hasVideo(path.toStdString());
+		if (video) {
+			to = videos_;
+		} else {
+			const Music sound(path.toStdString(), 48000, false);
+			if (!sound.ok() || box == videos_) {
+				bad << QFileInfo(path).fileName();
+				continue;
+			}
+			if (!box)
+				to = sound.length() < 30 * SEC ? effects_ : songs_;
 		}
-		SoundBox *to = box ? box : sound.length() < 30 * SEC ? effects_ : songs_;
 		added += to->add(path);
 	}
-	blog(LOG_INFO, "[timeline] %d file(s) for the sound boxes: %d added, %d not playable", int(files.size()), added,
+	blog(LOG_INFO, "[timeline] %d file(s) for the boxes: %d added, %d not playable", int(files.size()), added,
 	     int(bad.size()));
 	if (added)
 		save();
 	if (files.isEmpty() && !box)
-		say(tr("That's a link, not a file on this computer. Download the sound first, then drop the file."));
+		say(tr("That's a link, not a file on this computer. Download it first, then drop the file."));
 	else if (!bad.isEmpty())
-		say(tr("OBS can't play \"%1\" as sound.").arg(bad.join("\", \"")));
+		say((box == videos_ ? tr("There is no video OBS can play in \"%1\".") : tr("OBS can't play \"%1\"."))
+			    .arg(bad.join("\", \"")));
 	else if (added && !Engine::get().running())
-		say(tr("Added to your sounds. They're ready to drag in once you start the timeline."));
+		say(tr("Added. Ready to drag in once you start the timeline."));
 }
 
-// Effects land on "happening now"; a song waits for the one before it.
+// "Clip": what viewers saw in the half minute up to the red line.
+void Dock::saveClip()
+{
+	Engine &e = Engine::get();
+	const int64_t length = std::min(CLIP, e.playhead() - e.startedAt());
+	if (length < SEC) {
+		say(tr("Nothing has gone out yet, so there is nothing to clip."));
+		return;
+	}
+	char *dir = obs_frontend_get_current_record_output_path(); // where OBS puts recordings
+	const QString folder = QString::fromUtf8(dir);
+	bfree(dir);
+	os_mkdirs(folder.toUtf8().constData());
+	const QString path = folder + "/" + QDateTime::currentDateTime().toString("'Clip' yyyy-MM-dd HH-mm-ss") + ".mp4";
+	const int64_t saved = e.saveClip(path.toStdString(), length);
+	if (saved <= 0) {
+		say(tr("The clip could not be saved in %1.").arg(folder));
+		return;
+	}
+	videos_->add(path);
+	save();
+	say(tr("Saved the last %1 that went out. It's in your videos, ready to drag onto the timeline.").arg(clockText(saved)));
+}
+
+// Effects and videos land on "happening now"; a song waits for the one before it.
 void Dock::playNow(const QString &path, Lane lane)
 {
 	Engine &e = Engine::get();
@@ -249,7 +292,7 @@ void Dock::playNow(const QString &path, Lane lane)
 	if (lane == Lane::Music)
 		t = std::max(t, e.clips().musicEnd());
 	if (e.addClip(path.toStdString(), lane, t) < 0)
-		say(tr("OBS can't play \"%1\" as sound.").arg(QFileInfo(path).fileName()));
+		say(tr("OBS can't play \"%1\".").arg(QFileInfo(path).fileName()));
 }
 
 void Dock::say(const QString &text)
@@ -351,7 +394,7 @@ void Dock::sizePictures()
 {
 	// What the timeline and the line of text below leave for this row.
 	const int top = std::clamp(std::min((height() - 40) * 55 / 100, height() - 40 - view_->minimumSizeHint().height()), 120, 480);
-	const int room = width() - 2 * SOUNDS - 60;
+	const int room = width() - 3 * BOX - 70;
 	for (auto &c : boxes_)
 		c.box->grow(top - 40, std::max(90, room / int(boxes_.size() + 1) - 6));
 	next_->grow(top - 40, std::max(90, room / int(boxes_.size() + 1) - 6));
@@ -487,6 +530,18 @@ void Dock::showMonitor()
 		}
 		t = blocks[1].start;
 	}
+	const int64_t ahead = t - playhead;
+	auto caption = [&](const QString &name) {
+		return ahead >= 0 ? tr("%1, goes out in %2").arg(name, clockText(ahead))
+				  : tr("%1, went out %2 ago").arg(name, clockText(-ahead));
+	};
+	if (ClipInfo c; track < 0 && e.clips().videoAt(t, t, c)) {
+		const int id = 1000 + c.id; // apart from the cameras
+		r->lookAtFile(id, t, c.path, c.start);
+		monitor_->setPicture(r->seen(id, t), caption(QFileInfo(QString::fromStdString(c.path)).completeBaseName()),
+				     false);
+		return;
+	}
 	if (track < 0)
 		track = e.edl().at(t).to;
 	QString name;
@@ -500,10 +555,28 @@ void Dock::showMonitor()
 	}
 	if (!p)
 		p = e.pictureAt(track, t);
-	const int64_t ahead = t - playhead;
-	monitor_->setPicture(p, ahead >= 0 ? tr("%1, goes out in %2").arg(name, clockText(ahead))
-					   : tr("%1, went out %2 ago").arg(name, clockText(-ahead)),
-			     false);
+	monitor_->setPicture(p, caption(name), false);
+}
+
+void Dock::showNextVideo(const ClipInfo &video)
+{
+	if (nextVideo_ != video.id) {
+		nextVideo_ = video.id;
+		nextVideoPicture_ = nullptr;
+		FilePicture first;
+		if (VideoReader file(video.path, 480, 270); file.ok() && file.next(first)) {
+			auto p = std::make_shared<SmallPicture>();
+			p->width = first.width;
+			p->height = first.height;
+			p->bgrx = std::move(first.bgrx);
+			nextVideoPicture_ = p;
+		}
+	}
+	next_->setPicture(nextVideoPicture_,
+			  tr("Next in %1: %2")
+				  .arg(clockText(video.start - Engine::get().playhead()),
+				       QFileInfo(QString::fromStdString(video.path)).completeBaseName()),
+			  false);
 }
 
 // The cameras as they are now or, when looking at another moment, as they
@@ -514,7 +587,8 @@ void Dock::showPictures()
 	const int64_t playhead = e.playhead(), at = e.review() && e.review()->playing() ? view_->cursor()
 							  : view_->hovered() != NONE ? view_->hovered()
 							  : view_->cursor();
-	const int onAir = e.untilOnAir() > 0 ? -1 : e.onAir();
+	ClipInfo video;
+	const int onAir = e.untilOnAir() > 0 || e.clips().videoAt(playhead, playhead, video) ? -1 : e.onAir();
 	auto name = [&](int id) {
 		for (auto &c : boxes_)
 			if (c.id == id)
@@ -523,13 +597,23 @@ void Dock::showPictures()
 	};
 	for (auto &c : boxes_)
 		c.box->setPicture(at == NONE ? e.livePicture(c.id) : e.pictureAt(c.id, at), c.name, c.id == onAir);
+	int64_t videoStart = INT64_MAX;
+	for (auto &c : e.clips().list())
+		if (c.lane == Lane::Video && c.start > playhead && c.start < videoStart) {
+			video = c;
+			videoStart = c.start;
+		}
 	const auto blocks = e.edl().blocks(std::max(playhead, e.startedAt()), e.liveEdge());
-	for (size_t i = 1; i < blocks.size(); i++) {
+	for (size_t i = 1; i < blocks.size() && blocks[i].start < videoStart; i++) {
 		if (blocks[i].track == blocks[i - 1].track)
 			continue;
 		const int track = blocks[i].track;
 		next_->setPicture(e.pictureAt(track, blocks[i].start + e.edl().at(blocks[i].start).duration / 2),
 				  tr("Next in %1: %2").arg(clockText(blocks[i].start - playhead), name(track)), false);
+		return;
+	}
+	if (videoStart != INT64_MAX) {
+		showNextVideo(video);
 		return;
 	}
 	next_->setPicture(nullptr, tr("Next shot: no cut coming up"), false);
@@ -544,7 +628,7 @@ void Dock::tick()
 	const int64_t now = (int64_t)os_gettime_ns();
 	if (now < messageUntil_)
 		return;
-	size_t bytes = e.previewBytes();
+	size_t bytes = e.previewBytes() + e.clipBytes();
 	for (auto &t : e.tracks())
 		bytes += t.bytes;
 	const int64_t wait = e.untilOnAir();
@@ -599,7 +683,7 @@ void Dock::placeMonitor()
 
 static const char *keyOf(const SoundBox *box)
 {
-	return box->lane == Lane::Music ? "songs" : "sound_effects";
+	return box->lane == Lane::Video ? "videos" : box->lane == Lane::Music ? "songs" : "sound_effects";
 }
 
 // Settings live in the plugin's own config file, not in the scene collection.
@@ -613,9 +697,11 @@ void Dock::load()
 			delay_->setValue((int)obs_data_get_int(d, "delay"));
 		if (obs_data_has_user_value(d, "volume"))
 			view_->musicVolume->setValue((int)obs_data_get_int(d, "volume"));
+		if (obs_data_has_user_value(d, "video_volume"))
+			view_->videoVolume->setValue((int)obs_data_get_int(d, "video_volume"));
 		if (obs_data_has_user_value(d, "effects_volume"))
 			view_->effectsVolume->setValue((int)obs_data_get_int(d, "effects_volume"));
-		for (auto *box : {songs_, effects_})
+		for (auto *box : {videos_, songs_, effects_})
 			for (const QString &f : QString::fromUtf8(obs_data_get_string(d, keyOf(box)))
 							.split('\n', Qt::SkipEmptyParts))
 				box->add(f);
@@ -650,8 +736,9 @@ void Dock::save()
 	obs_data_set_int(d, "review_volume", loudness_->value());
 	obs_data_set_int(d, "delay", delay_->value());
 	obs_data_set_int(d, "volume", view_->musicVolume->value());
+	obs_data_set_int(d, "video_volume", view_->videoVolume->value());
 	obs_data_set_int(d, "effects_volume", view_->effectsVolume->value());
-	for (auto *box : {songs_, effects_})
+	for (auto *box : {videos_, songs_, effects_})
 		obs_data_set_string(d, keyOf(box), box->files().join('\n').toUtf8().constData());
 	obs_data_set_int(d, "fade_ms", fadeMs_->value());
 	obs_data_set_string(d, "music", musicPath_.toUtf8().constData());

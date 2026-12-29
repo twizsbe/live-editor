@@ -31,7 +31,8 @@ else()
 endif()
 
 # Everything except the module entry point, so the tests can link it.
-add_library(timeline-core STATIC src/clips.cpp src/edl.cpp src/live-sound.cpp src/music.cpp src/previews.cpp src/review.cpp src/track.cpp src/engine.cpp)
+add_library(timeline-core STATIC src/clips.cpp src/edl.cpp src/live-sound.cpp src/music.cpp src/previews.cpp src/review.cpp src/track.cpp src/video-file.cpp
+  src/clip-saver.cpp src/engine.cpp)
 target_include_directories(timeline-core PUBLIC src)
 target_link_libraries(timeline-core PUBLIC OBS::libobs ffmpeg Threads::Threads)
 

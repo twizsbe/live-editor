@@ -75,7 +75,7 @@ void PictureBox::paintEvent(QPaintEvent *)
 
 SoundBox::SoundBox(Lane l, QWidget *parent) : QListWidget(parent), lane(l)
 {
-	setObjectName(l == Lane::Music ? "timelineSongs" : "timelineEffects");
+	setObjectName(l == Lane::Video ? "timelineVideos" : l == Lane::Music ? "timelineSongs" : "timelineEffects");
 	setSelectionMode(QAbstractItemView::ExtendedSelection);
 	setDragDropMode(QAbstractItemView::DragDrop);
 	setDefaultDropAction(Qt::CopyAction);
@@ -194,7 +194,9 @@ void SoundBox::paintEvent(QPaintEvent *ev)
 	QPainter p(viewport());
 	p.setPen(palette().color(QPalette::PlaceholderText));
 	p.drawText(viewport()->rect().adjusted(6, 6, -6, -6), Qt::AlignCenter | Qt::TextWordWrap,
-		   lane == Lane::Music ? tr("Drop songs here to keep them ready") : tr("Drop sound effects here to keep them ready"));
+		   lane == Lane::Video   ? tr("Drop videos here, or press Clip to save what just went out")
+		   : lane == Lane::Music ? tr("Drop songs here to keep them ready")
+					 : tr("Drop sound effects here to keep them ready"));
 }
 
 } // namespace tl

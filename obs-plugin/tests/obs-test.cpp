@@ -243,7 +243,7 @@ static void checkClips(const char *song, const char *effect)
 	for (size_t i = 0; i < sound.size(); i += 480) {
 		float *out[2] = {&sound[i], &other[i]};
 		const int64_t t = (int64_t)i * SEC / RATE;
-		songs = songs && row.mixInto(t, out, 480, RATE, 1, 0.5f) == (t >= SEC && t < 5 * SEC);
+		songs = songs && row.mixInto(t, out, 480, RATE, {1, 1, 0.5f}) == (t >= SEC && t < 5 * SEC);
 	}
 	const double full = 8000 / 32768.;
 	auto at = [&](double s, double hz) { return std::abs(tone((size_t)(s * RATE), hz)) / full; };
@@ -453,9 +453,9 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 		auto level = [&](int voice) { return std::abs(tone(at + 1000, TONE[voice])) / LOUD[voice]; };
 		for (int v : {GLOBAL_MIC, SHARED_MIC})
 			wrongMic += std::fabs(level(v) - 1) > 0.05;
-		if (content < reviewFrom - SEC / 5 || content > reviewTo + 2 * SEC) {
+		if (content < reviewFrom - SEC / 4 || content > reviewTo + SEC) {
 			wrongDesktop += std::fabs(level(DESKTOP) - 1) > 0.05;
-		} else if (content > reviewFrom + SEC / 20 && content < reviewTo) {
+		} else if (content > reviewFrom && content < reviewTo) {
 			wrongDesktop += level(DESKTOP) > 0.02;
 			silenced++;
 		}
@@ -500,6 +500,136 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	CHECK(worstPhase < 5, "music never skips a sample across cuts and loops (phase moved %.2f deg)", worstPhase);
 	// Beeps that start part way into a window smear a little into this tone.
 	CHECK(hi - lo < 0.02, "music volume is steady (%.3f to %.3f)", lo, hi);
+}
+
+// The number drawn in a full-size picture, as in onVideo.
+static int64_t numberIn(const std::vector<uint8_t> &bgrx, int width, int height)
+{
+	int64_t n = 0;
+	for (int b = 0; b < BITS; b++)
+		if (bgrx[(size_t(height * 32 / H) * width + (b * 32 + 16) * width / W) * 4 + 1] > 128)
+			n |= 1ll << b;
+	return n;
+}
+
+// Saves what just went out, then puts that video on the timeline twice.
+static void checkVideos(Engine &e, const video_scale_info &conv)
+{
+	const char *file = "timeline-test-clip.mp4";
+	const int64_t pressed = e.playhead(), length = e.saveClip(file, 3 * SEC);
+	std::vector<FilePicture> pictures;
+	{
+		VideoReader r(file, W, H);
+		FilePicture p;
+		while (r.ok() && r.next(p))
+			pictures.push_back(p);
+	}
+	CHECK(hasVideo(file) && !hasVideo("timeline-test-music.wav") && pictures.size() > 60, "a clip is saved (%.2f s, %zu pictures)",
+	      length / 1e9, pictures.size());
+	if (pictures.empty())
+		return;
+	auto number = [&](size_t i) { return numberIn(pictures[i].bgrx, W, H); };
+	size_t gaps = 0;
+	for (size_t i = 1; i < pictures.size(); i++)
+		gaps += number(i) != number(i - 1) + (pictures[i].ts - pictures[i - 1].ts + FRAME / 2) / FRAME;
+	const double ends = (pressed - (t0 + number(pictures.size() - 1) * FRAME)) / 1e6;
+	const double starts = (pressed - (t0 + number(0) * FRAME)) / 1e6;
+	CHECK(gaps <= 2 * obs_get_lagged_frames() && ends > -50 && ends < 700 && starts > 2900 && starts < 4800,
+	      "it ends at the red line (%.0f ms before) and starts 3 s earlier (%.0f ms before), %zu gaps", ends, starts, gaps);
+
+	Music clipSound(file, RATE, false);
+	std::vector<float> heardIn(size_t(length * RATE / SEC) / 480 * 480), other(heardIn.size());
+	for (size_t i = 0; i < heardIn.size(); i += 480) {
+		float *out[2] = {&heardIn[i], &other[i]};
+		clipSound.mixInto(out, 480, 1, 1);
+	}
+	// In a clip, as live, a beep starts with every 30th picture.
+	int64_t beepAt = NONE;
+	for (size_t i = 5; i < pictures.size() && beepAt == NONE; i++)
+		if (number(i) % FPS == 0)
+			beepAt = pictures[i].ts;
+	{
+		std::lock_guard<std::mutex> l(soundMutex);
+		sound = heardIn;
+		size_t on = size_t((beepAt - 100 * MS) * RATE / SEC);
+		while (on + 48 < sound.size() && std::abs(tone(on, TONE[GLOBAL_MIC], 48)) < LOUD[GLOBAL_MIC] / 2)
+			on++;
+		const double off = (on + 24) * 1000. / RATE - beepAt / 1e6;
+		CHECK(std::fabs(off) < 40, "picture and sound of a clip belong together (%.1f ms apart)", off);
+	}
+
+	// So that its beeps fall between the live ones.
+	int64_t at = e.playhead() + 1500 * MS;
+	at += (SEC / 2 - (at + beepAt - t0) % SEC + SEC) % SEC;
+	at = t0 + (at - t0 + FRAME / 2) / FRAME * FRAME;
+	CHECK(e.addClip(file, Lane::Video, at) >= 0 && e.addClip("timeline-test-music.wav", Lane::Video, at + 60 * SEC) < 0,
+	      "drop the clip on the timeline; a song isn't a video");
+	const int64_t full = e.clips().list().back().full, again = at + full;
+	const int second = e.addClip(file, Lane::Video, again);
+	e.clips().setKeepLive(second, true);
+	CHECK(std::llabs(full - length) < 100 * MS, "it is as long as the file (%.2f s)", full / 1e9);
+	Review *r = e.review();
+	SmallPicturePtr seen;
+	for (int i = 0; i < 200 && !seen; i++) {
+		r->lookAtFile(1000, at + SEC, file, at);
+		os_sleep_ms(10);
+		seen = r->seen(1000, at + SEC);
+	}
+	CHECK(seen && std::llabs(numberIn(seen->bgrx, seen->width, seen->height) - number(0) - FPS) <= 1,
+	      "the big preview shows the video before it goes out");
+
+	shots.clear();
+	{
+		std::lock_guard<std::mutex> l(soundMutex);
+		sound.clear();
+	}
+	const uint32_t laggedBefore = obs_get_lagged_frames();
+	obs_add_raw_video_callback(&conv, onVideo, nullptr);
+	audio_output_connect(obs_get_audio(), 0, nullptr, onAudio, nullptr);
+	while (e.playhead() < again + full + 1500 * MS)
+		os_sleep_ms(20);
+	obs_remove_raw_video_callback(onVideo, nullptr);
+	audio_output_disconnect(obs_get_audio(), 0, onAudio, nullptr);
+
+	size_t judged = 0, wrong = 0;
+	for (auto &s : shots) {
+		const int64_t t = s.ts - e.delay();
+		if (std::llabs(t - at) < 3 * FRAME || std::llabs(t - again) < 3 * FRAME || std::llabs(t - again - full) < 3 * FRAME)
+			continue;
+		const bool video = t > at && t < again + full;
+		const int64_t in = t - (t < again ? at : again);
+		const int64_t want = video ? number(0) + (in + FRAME / 2) / FRAME : (t - t0 + FRAME / 2) / FRAME;
+		judged++;
+		wrong += std::llabs(s.number - want) > (video ? 1 : 0);
+	}
+	CHECK(judged > 200 && wrong <= 2 * (obs_get_lagged_frames() - laggedBefore),
+	      "a video covers the cameras from its first picture to its last (%zu pictures, %zu wrong)", judged, wrong);
+
+	std::lock_guard<std::mutex> l(soundMutex);
+	auto level = [&](int64_t t) {
+		const int64_t i = (int64_t)llrint((double)(t + e.delay() - soundStart) * RATE / 1e9) + 1500;
+		return i < 0 || i + 480 > (int64_t)sound.size() ? -1. : std::abs(tone((size_t)i, TONE[GLOBAL_MIC])) / LOUD[GLOBAL_MIC];
+	};
+	int bad = 0, beeps = 0;
+	auto expect = [&](int64_t t, double want, const char *what) {
+		for (int64_t edge : {at, again, again + full})
+			if (std::llabs(t - edge) < 200 * MS)
+				return;
+		const double v = level(t);
+		if (v < 0)
+			return;
+		beeps++;
+		if (std::fabs(v - want) > 0.1) {
+			bad++;
+			printf("  %s at %.2f s: %.2f instead of %.0f\n", what, (t - at) / 1e9, v, want);
+		}
+	};
+	for (int64_t t = t0 + ((at - t0) / SEC - 1) * SEC; t < again + full + SEC; t += SEC)
+		expect(t, t < at || t > again ? 1 : 0, "live beep");
+	for (int64_t start : {at, again})
+		for (int64_t in = beepAt; in < full - 200 * MS; in += SEC)
+			expect(start + in, 1, "beep in the video");
+	CHECK(beeps >= 8 && bad == 0, "its sound replaces live sound, or plays with it if asked to (%d beeps, %d wrong)", beeps, bad);
 }
 
 static std::string dataDir(const std::string &prefix, const std::string &module)
@@ -549,7 +679,7 @@ int main(int argc, char **argv)
 		printf("OBS could not start video or audio\n");
 		return 2;
 	}
-	for (const char *m : {"obs-transitions", "obs-x264"}) {
+	for (const char *m : {"obs-transitions", "obs-x264", "obs-ffmpeg"}) {
 		obs_module_t *mod = nullptr;
 		bool loaded = false;
 		for (const std::string &dir : {prefix + "/lib/obs-modules/core/", prefix + "/core/" + m + "/"}) {
@@ -653,6 +783,7 @@ int main(int argc, char **argv)
 		audio_output_disconnect(obs_get_audio(), 0, onAudio, nullptr);
 		lagged = obs_get_lagged_frames() - laggedBefore;
 		checkRun(started, e.delay(), c1, c2, c3, c4, c5, c6, clip);
+		checkVideos(e, conv);
 		e.stop();
 		os_sleep_ms(300);
 	}

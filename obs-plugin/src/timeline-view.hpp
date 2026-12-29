@@ -1,5 +1,5 @@
-// The drawn timeline: the cameras' blocks with a music and a sound effects
-// track below. The clips stay where they are and the red line moves over them;
+// The drawn timeline: the cameras' blocks, a track of videos above them, and
+// music and sound effects below. The clips stay where they are and the red line moves over them;
 // when it runs out of room the page turns. The blue line is the editor's own.
 #pragma once
 #include "clips.hpp"
@@ -14,15 +14,15 @@ class QSlider;
 namespace tl {
 
 QString clockText(int64_t ns);
-// The sound files in a drag, including those in dragged folders.
+// The files in a drag, including those in dragged folders.
 QStringList filesIn(const QMimeData *data);
 
 class TimelineView : public QWidget {
 	Q_OBJECT
 public:
 	explicit TimelineView(QWidget *parent = nullptr);
-	QSize sizeHint() const override { return {900, 200}; }
-	QSize minimumSizeHint() const override { return {480, 160}; }
+	QSize sizeHint() const override { return {900, 240}; }
+	QSize minimumSizeHint() const override { return {480, 197}; }
 	int brush() const { return brush_; }
 	void setBrush(int track);
 	int64_t hovered() const; // the moment under the mouse, or NONE
@@ -36,7 +36,7 @@ public:
 	std::string transition; // for new cuts
 	int64_t duration = 0;
 	QString loopName;
-	QSlider *musicVolume, *effectsVolume;
+	QSlider *videoVolume, *musicVolume, *effectsVolume;
 	static QColor colour(int track);
 
 signals:
@@ -68,12 +68,13 @@ private:
 	double xOf(int64_t t) const;
 	int64_t timeAt(double x) const;
 	int64_t cutNear(double x) const; // NONE = none
-	QRectF video() const;
+	QRectF cameras() const;
 	QRectF row(Lane lane) const;
 	Lane laneAt(double y) const;
+	bool onCameras(double y) const;
 	std::vector<Drawn> drawnClips() const;
 	const Drawn *hit(const std::vector<Drawn> &clips, const QPointF &p) const;
-	void paintSounds(QPainter &p, const QColor &ink, const QColor &quiet);
+	void paintClips(QPainter &p, const QColor &ink, const QColor &quiet);
 
 	int64_t pageStart_ = NONE, pageLength_ = 1;
 	int brush_ = -1;           // scene being painted, -1 = none
@@ -82,9 +83,9 @@ private:
 	double pressX_ = -1;       // until the mouse moves enough to be a drag
 	int64_t dragging_ = NONE;  // cut being moved
 	int64_t paintFrom_ = NONE; // start of the range being painted
-	int clip_ = -1;            // sound being moved or trimmed, -1 = none
+	int clip_ = -1;            // file being moved or trimmed, -1 = none
 	bool trimming_ = false;
-	int64_t clipGrab_ = 0;     // where in the sound it was grabbed
+	int64_t clipGrab_ = 0;     // where in the file it was grabbed
 	QPointF mouse_{-1, -1};
 	QPointF drop_{-1, -1};     // where a dragged file would land
 };

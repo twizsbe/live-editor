@@ -136,9 +136,10 @@ bool Engine::start(const std::vector<obs_source_t *> &scenes, EngineSettings set
 	}
 	obs_source_release(current);
 	takeMissedScene();
+	saver_.start(tracks_.front()->encoderId(), settings.bitrateKbps);
 	Review::Host host;
 	host.mix = [this](int64_t t, float *const *out, size_t frames, int only) { mixScenes(t, out, frames, only); };
-	host.volume = [this](Lane l) { return (l == Lane::Music ? musicVolume_ : effectsVolume_).load(); };
+	host.volume = [this](Lane l) { return volume_[(int)l].load(); };
 	host.packets = [this](int track, int64_t after, int64_t t) {
 		std::lock_guard<std::mutex> l(tracksMutex_);
 		Track *k = find(track);
@@ -169,6 +170,7 @@ void Engine::stop()
 		heard_ = nullptr;
 	}
 	review_.reset();
+	saver_.stop();
 	signal_handler_disconnect(obs_get_signal_handler(), "channel_change", onChannelChange, this);
 	obs_source_t *current = obs_get_output_source(0);
 	watch(current, false);
@@ -193,6 +195,13 @@ void Engine::stop()
 		live_.reset();
 	}
 	clips_.clear();
+	obs_enter_graphics();
+	for (auto &v : videos_)
+		gs_texture_destroy(v.texture);
+	videos_.clear();
+	closing_.clear();
+	videoOnAir_ = -1;
+	obs_leave_graphics();
 	blog(LOG_INFO, "[timeline] stopped");
 }
 
@@ -310,8 +319,10 @@ void Engine::audioTick(int track)
 	std::function<bool(obs_source_t *)> leaveOut;
 	{
 		std::lock_guard<std::mutex> l(tracksMutex_);
-		if (Review *r = heard_; r && r->audible())
-			leaveOut = [s = speakers_](obs_source_t *source) { return s.capturedBy(source); };
+		if (Review *r = heard_)
+			leaveOut = [r, s = speakers_](obs_source_t *source) {
+				return r->audibleAt((int64_t)obs_source_get_audio_timestamp(source)) && s.capturedBy(source);
+			};
 	}
 	live->collect(scenes, playhead() - 2 * SEC, leaveOut);
 }
@@ -388,6 +399,12 @@ size_t Engine::previewBytes() const
 void Engine::mixScenes(int64_t t, float *const *out, size_t frames, int only)
 {
 	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
+	const int64_t span = (int64_t)frames * SEC / rate;
+	const float live0 = only >= 0 ? 1 : clips_.liveShare(t), live1 = only >= 0 ? 1 : clips_.liveShare(t + span);
+	if (live0 <= 0 && live1 <= 0)
+		return;
+	std::vector<float> sum(frames * 2);
+	float *const to[2] = {sum.data(), sum.data() + frames};
 	// Sound can reach a little further back than the first picture.
 	if (t >= startedAt_) {
 		std::lock_guard<std::mutex> l(tracksMutex_);
@@ -413,11 +430,14 @@ void Engine::mixScenes(int64_t t, float *const *out, size_t frames, int only)
 			const float g0 = (float)gain(a), g1 = (float)gain(b);
 			if (g0 <= 0 && g1 <= 0)
 				continue;
-			k->audio().mixInto(t, out, frames,
+			k->audio().mixInto(t, to, frames,
 					   [&](size_t i) { return g0 + (g1 - g0) * float(i) / float(frames); });
 		}
-		live_->everywhere().mixInto(t, out, frames, [](size_t) { return 1.0f; });
+		live_->everywhere().mixInto(t, to, frames, [](size_t) { return 1.0f; });
 	}
+	for (int ch = 0; ch < 2; ch++)
+		for (size_t i = 0; i < frames; i++)
+			out[ch][i] += to[ch][i] * (live0 + (live1 - live0) * float(i) / float(frames));
 }
 
 void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
@@ -425,12 +445,12 @@ void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
 	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
 	const int64_t t = ts - settings_.delay;
 	mixScenes(t, out, frames, -1);
-	const bool song = clips_.mixInto(t, out, frames, rate, musicVolume_, effectsVolume_);
+	const bool song = clips_.mixInto(t, out, frames, rate, {volume_[0], volume_[1], volume_[2]});
 	clips_.prune(t - (HISTORY - 1) * settings_.delay);
 	std::lock_guard<std::mutex> l(musicMutex_);
 	if (music_) {
 		// The looping song makes way for songs on the music track.
-		const float to = song ? 0.0f : musicVolume_.load();
+		const float to = song ? 0.0f : volume_[(int)Lane::Music].load();
 		music_->mixInto(out, frames, loopVolume_, to);
 		loopVolume_ = to;
 	}
@@ -540,6 +560,7 @@ void Engine::tickProgram()
 		return;
 	// Half a picture early, so a cut lands on the nearest picture.
 	const int64_t t = (int64_t)obs_get_video_frame_time() - settings_.delay + settings_.frame / 2;
+	tickVideo(t);
 	std::lock_guard<std::mutex> p(programMutex_);
 	std::lock_guard<std::mutex> l(tracksMutex_);
 	if (!program_)
@@ -570,6 +591,88 @@ void Engine::tickProgram()
 	edl_.prune(t - (HISTORY - 1) * settings_.delay); // the rest is still on screen
 }
 
+// Opens the coming video a few seconds early, so it starts on time.
+void Engine::tickVideo(int64_t t)
+{
+	closing_.erase(std::remove_if(closing_.begin(), closing_.end(), [](auto &p) { return p->finished(); }), closing_.end());
+	videoOnAir_ = -1;
+	ClipInfo now, coming;
+	const bool playing = clips_.videoAt(t, t, now);
+	const bool soon = clips_.videoAt(playing ? now.end : t, t + 3 * SEC, coming);
+	auto wanted = [&](const Video &v) {
+		return (playing && v.id == now.id && v.start == now.start) || (soon && v.id == coming.id && v.start == coming.start);
+	};
+	for (auto it = videos_.begin(); it != videos_.end();) {
+		if (wanted(*it)) {
+			++it;
+			continue;
+		}
+		it->player->quit();
+		closing_.push_back(std::move(it->player));
+		gs_texture_t *old = it->texture;
+		it = videos_.erase(it);
+		obs_enter_graphics();
+		gs_texture_destroy(old);
+		obs_leave_graphics();
+	}
+	auto open = [&](const ClipInfo &c) {
+		for (auto &v : videos_)
+			if (v.id == c.id)
+				return;
+		videos_.push_back({c.id, c.start, std::make_unique<VideoPlayer>(c.path), {}, nullptr});
+	};
+	if (playing)
+		open(now);
+	if (soon)
+		open(coming);
+	if (playing)
+		videoOnAir_ = now.id;
+	for (auto &v : videos_) {
+		if (v.id != videoOnAir_ || !v.player->advance(t - v.start, v.picture))
+			continue;
+		const FilePicture &p = v.picture;
+		obs_enter_graphics();
+		if (v.texture && ((int)gs_texture_get_width(v.texture) != p.width || (int)gs_texture_get_height(v.texture) != p.height)) {
+			gs_texture_destroy(v.texture);
+			v.texture = nullptr;
+		}
+		if (!v.texture)
+			v.texture = gs_texture_create(p.width, p.height, GS_BGRX, 1, nullptr, GS_DYNAMIC);
+		gs_texture_set_image(v.texture, p.bgrx.data(), p.width * 4, false);
+		obs_leave_graphics();
+	}
+}
+
+static void fillBlack(uint32_t cx, uint32_t cy)
+{
+	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+	gs_effect_set_color(gs_effect_get_param_by_name(solid, "color"), 0xFF000000);
+	while (gs_effect_loop(solid, "Solid"))
+		gs_draw_sprite(nullptr, 0, cx, cy);
+}
+
+void Engine::renderVideo(uint32_t cx, uint32_t cy)
+{
+	for (auto &v : videos_) {
+		if (v.id != videoOnAir_ || !v.texture)
+			continue;
+		fillBlack(cx, cy);
+		const float w = (float)gs_texture_get_width(v.texture), h = (float)gs_texture_get_height(v.texture);
+		const float scale = std::min((float)cx / w, (float)cy / h);
+		const bool previous = gs_framebuffer_srgb_enabled();
+		gs_enable_framebuffer_srgb(true);
+		gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_OPAQUE);
+		gs_effect_set_texture_srgb(gs_effect_get_param_by_name(effect, "image"), v.texture);
+		gs_matrix_push();
+		gs_matrix_translate3f(((float)cx - w * scale) / 2, ((float)cy - h * scale) / 2, 0);
+		gs_matrix_scale3f(scale, scale, 1);
+		while (gs_effect_loop(effect, "Draw"))
+			gs_draw_sprite(v.texture, 0, 0, 0);
+		gs_matrix_pop();
+		gs_enable_framebuffer_srgb(previous);
+	}
+}
+
 // programMutex_ held. 0 would tell OBS to call the transition off.
 void Engine::setFade(const Mix &m)
 {
@@ -584,12 +687,9 @@ void Engine::renderProgram()
 {
 	// Black behind it all: OBS's live scene is drawn underneath.
 	obs_video_info ovi;
-	if (obs_get_video_info(&ovi)) {
-		gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
-		gs_effect_set_color(gs_effect_get_param_by_name(solid, "color"), 0xFF000000);
-		while (gs_effect_loop(solid, "Solid"))
-			gs_draw_sprite(nullptr, 0, ovi.base_width, ovi.base_height);
-	}
+	const bool sized = obs_get_video_info(&ovi);
+	if (sized)
+		fillBlack(ovi.base_width, ovi.base_height);
 	obs_source_t *t;
 	{
 		std::lock_guard<std::mutex> l(programMutex_);
@@ -598,6 +698,8 @@ void Engine::renderProgram()
 	if (t)
 		obs_source_video_render(t);
 	obs_source_release(t);
+	if (sized && running_)
+		renderVideo(ovi.base_width, ovi.base_height);
 
 	// OBS may tick the transition before tickProgram() runs, so have the
 	// next picture's value ready for it.
@@ -628,6 +730,7 @@ void Engine::enumProgram(obs_source_enum_proc_t cb, void *param)
 void registerProgramType()
 {
 	registerReviewType();
+	registerClipOutput();
 	static obs_source_info i = {};
 	i.id = "timeline_program";
 	i.type = OBS_SOURCE_TYPE_INPUT;

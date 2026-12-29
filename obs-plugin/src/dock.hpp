@@ -1,6 +1,7 @@
 // The timeline panel along the bottom of the OBS window.
 #pragma once
 #include "clips.hpp"
+#include "previews.hpp"
 #include <QPointer>
 #include <QTimer>
 #include <QWidget>
@@ -55,6 +56,8 @@ private:
 	void showPictures();
 	void sizePictures();
 	SoundBox *addSoundBox(QHBoxLayout *row, Lane lane, const QString &title);
+	void saveClip();
+	void showNextVideo(const ClipInfo &video);
 	void keep(const QStringList &files, SoundBox *box);
 	void playNow(const QString &path, Lane lane);
 	void say(const QString &text);
@@ -71,11 +74,13 @@ private:
 	};
 	std::vector<Camera> boxes_;
 	PictureBox *next_;
+	int nextVideo_ = -1; // whose first picture this is
+	SmallPicturePtr nextVideoPicture_;
 	QPointer<PictureBox> monitor_;
 	QPushButton *play_;
 	QComboBox *hear_;
 	QSlider *loudness_;
-	SoundBox *songs_, *effects_;
+	SoundBox *videos_, *songs_, *effects_;
 	QComboBox *transitions_;
 	QSpinBox *fadeMs_;
 	QLabel *status_;

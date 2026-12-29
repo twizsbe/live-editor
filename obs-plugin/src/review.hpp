@@ -5,6 +5,7 @@
 #include "clips.hpp"
 #include "previews.hpp"
 #include "track.hpp"
+#include "video-file.hpp"
 #include <atomic>
 #include <functional>
 #include <map>
@@ -42,11 +43,13 @@ public:
 	int64_t position() const; // the moment heard right now
 	void listenTo(int track) { only_ = track; } // -1 = the edit
 	void setVolume(float v) { obs_source_set_volume(speaker_, v); }
-	// Sound may still come out of the speakers.
-	bool audible() const;
+	// Sound may have come out of the speakers at that time (system clock).
+	bool audibleAt(int64_t time) const;
 
 	// Ask for the full-size picture of a track at t; it arrives a little later.
 	void look(int track, int64_t t);
+	// The same for a video on the timeline; `track` is any number for it.
+	void lookAtFile(int track, int64_t t, const std::string &path, int64_t start);
 	SmallPicturePtr seen(int track, int64_t t) const;
 
 	obs_source_t *speaker() const { return speaker_; } // for the tests
@@ -60,22 +63,26 @@ private:
 	void mixClips(int64_t t, float *const *out, size_t frames, uint32_t rate);
 	void pictureLoop();
 	void closeDecoder();
+	SmallPicturePtr fromFile(const std::string &path, int64_t start, int64_t t);
 
 	Host host_;
 	obs_source_t *speaker_;
 	std::thread soundThread_, pictureThread_;
 	std::atomic<bool> playing_{false}, quit_{false};
 	std::atomic<int> only_{-1};
-	std::atomic<int64_t> offset_{0}, silentAt_{0};
+	std::atomic<int64_t> offset_{0}, loudFrom_{0}, silentAt_{0};
 	std::map<int, Playing> clipSounds_; // sound thread only
 
 	mutable std::mutex mutex_;
 	std::condition_variable wake_;
 	int wantTrack_ = -1, seenTrack_ = -1;
-	int64_t wantTime_ = 0;
+	int64_t wantTime_ = 0, wantStart_ = 0;
+	std::string wantFile_; // empty = a camera
 	bool wanted_ = false;
 	SmallPicturePtr seen_;
 
+	std::unique_ptr<VideoReader> file_; // picture thread only
+	std::string filePath_;
 	AVCodecContext *codec_ = nullptr; // picture thread only
 	SwsContext *sws_ = nullptr;
 };

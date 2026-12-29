@@ -1,4 +1,4 @@
-// The parts above the timeline: camera previews and the box of sounds.
+// The parts above the timeline: camera previews and the boxes of files.
 #pragma once
 #include "clips.hpp"
 #include "previews.hpp"
@@ -27,7 +27,7 @@ private:
 	bool onAir_ = false;
 };
 
-// Sounds kept ready between streams: drag one onto the timeline, or
+// Videos or sounds kept ready between streams: drag one onto the timeline, or
 // double-click it to play it at this moment.
 class SoundBox : public QListWidget {
 	Q_OBJECT

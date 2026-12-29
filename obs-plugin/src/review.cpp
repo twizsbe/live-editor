@@ -92,7 +92,7 @@ Review::Review(Host host) : host_(std::move(host))
 {
 	// Never put on an output channel or in a scene, so it can't be streamed.
 	speaker_ = obs_source_create_private("timeline_review", "Timeline review", nullptr);
-	obs_source_set_monitoring_type(speaker_, OBS_MONITORING_TYPE_MONITOR_ONLY);
+	obs_source_set_monitoring_enabled(speaker_, true);
 	obs_source_inc_active(speaker_);
 	pictureThread_ = std::thread([this] {
 		os_set_thread_name("timeline review");
@@ -117,6 +117,10 @@ void Review::play(int64_t from)
 {
 	pause();
 	offset_ = from - (int64_t)os_gettime_ns() - LEAD;
+	// Sound is recorded a little late, so don't forget a review just stopped.
+	const int64_t now = (int64_t)os_gettime_ns();
+	if (now > silentAt_ + 3 * SEC)
+		loudFrom_ = now;
 	playing_ = true;
 	soundThread_ = std::thread([this, from] {
 		os_set_thread_name("timeline review sound");
@@ -127,7 +131,7 @@ void Review::play(int64_t from)
 void Review::pause()
 {
 	if (playing_)
-		silentAt_ = (int64_t)os_gettime_ns() + 1500 * MS; // the speakers' own buffer
+		silentAt_ = (int64_t)os_gettime_ns() + 700 * MS; // the speakers' own buffer
 	playing_ = false;
 	if (soundThread_.joinable())
 		soundThread_.join();
@@ -138,9 +142,9 @@ int64_t Review::position() const
 	return (int64_t)os_gettime_ns() + offset_;
 }
 
-bool Review::audible() const
+bool Review::audibleAt(int64_t time) const
 {
-	return playing_ || (int64_t)os_gettime_ns() < silentAt_;
+	return time > loudFrom_ - 100 * MS && (playing_ || time < silentAt_);
 }
 
 void Review::soundLoop(int64_t from)
@@ -218,12 +222,19 @@ void Review::mixClips(int64_t t, float *const *out, size_t frames, uint32_t rate
 
 void Review::look(int track, int64_t t)
 {
+	lookAtFile(track, t, "", 0);
+}
+
+void Review::lookAtFile(int track, int64_t t, const std::string &path, int64_t start)
+{
 	{
 		std::lock_guard<std::mutex> l(mutex_);
-		if (track == wantTrack_ && t == wantTime_)
+		if (track == wantTrack_ && t == wantTime_ && start == wantStart_)
 			return;
 		wantTrack_ = track;
 		wantTime_ = t;
+		wantStart_ = start;
+		wantFile_ = path;
 		wanted_ = true;
 	}
 	wake_.notify_all();
@@ -233,6 +244,23 @@ SmallPicturePtr Review::seen(int track, int64_t t) const
 {
 	std::lock_guard<std::mutex> l(mutex_);
 	return seen_ && seenTrack_ == track && std::llabs(seen_->ts - t) < 150 * MS ? seen_ : nullptr;
+}
+
+SmallPicturePtr Review::fromFile(const std::string &path, int64_t start, int64_t t)
+{
+	if (!file_ || filePath_ != path) {
+		file_ = std::make_unique<VideoReader>(path, WIDTH, WIDTH * 9 / 16);
+		filePath_ = path;
+	}
+	FilePicture p;
+	if (!file_->at(t - start, p))
+		return nullptr;
+	auto pic = std::make_shared<SmallPicture>();
+	pic->ts = t;
+	pic->width = p.width;
+	pic->height = p.height;
+	pic->bgrx = std::move(p.bgrx);
+	return pic;
 }
 
 void Review::closeDecoder()
@@ -255,7 +283,20 @@ void Review::pictureLoop()
 		wanted_ = false;
 		const int want = wantTrack_;
 		const int64_t t = wantTime_;
+		if (!wantFile_.empty()) {
+			const std::string path = wantFile_;
+			const int64_t start = wantStart_;
+			l.unlock();
+			SmallPicturePtr pic = fromFile(path, start, t);
+			l.lock();
+			if (pic) {
+				seen_ = pic;
+				seenTrack_ = want;
+			}
+			continue;
+		}
 		l.unlock();
+		file_.reset();
 		// Carry on from the last picture if it is close behind; otherwise
 		// start again from the keyframe before t.
 		if (want != track || decoded == NONE || t < decoded || t > decoded + SEC) {
@@ -315,6 +356,7 @@ void Review::pictureLoop()
 	}
 	l.unlock();
 	closeDecoder();
+	file_.reset();
 	sws_freeContext(sws_);
 	av_packet_free(&packet);
 	av_frame_free(&frame);
