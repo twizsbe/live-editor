@@ -31,13 +31,14 @@ else()
 endif()
 
 # Everything except the module entry point, so the tests can link it.
-add_library(timeline-core STATIC src/clips.cpp src/edl.cpp src/live-sound.cpp src/music.cpp src/track.cpp src/engine.cpp)
+add_library(timeline-core STATIC src/clips.cpp src/edl.cpp src/live-sound.cpp src/music.cpp src/previews.cpp src/track.cpp src/engine.cpp)
 target_include_directories(timeline-core PUBLIC src)
 target_link_libraries(timeline-core PUBLIC OBS::libobs ffmpeg Threads::Threads)
 
 find_package(obs-frontend-api REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
-add_library(obs-timeline MODULE src/plugin.cpp src/dock.cpp src/dock.hpp)
+add_library(obs-timeline MODULE src/plugin.cpp src/dock.cpp src/dock.hpp
+  src/timeline-view.cpp src/timeline-view.hpp src/widgets.cpp src/widgets.hpp)
 target_link_libraries(obs-timeline PRIVATE timeline-core OBS::obs-frontend-api Qt6::Widgets)
 set_target_properties(obs-timeline PROPERTIES PREFIX "" AUTOMOC ON)
 

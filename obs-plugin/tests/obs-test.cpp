@@ -211,6 +211,84 @@ static void writeTone(const char *path, double hz, uint32_t seconds)
 
 // --- the tests --------------------------------------------------------------
 
+// The two audio tracks by themselves: a 3 s song and a 1 s effect.
+static void checkClips(const char *song, const char *effect)
+{
+	ClipRow row;
+	const int first = row.add(song, Lane::Music, SEC, RATE, 0), second = row.add(song, Lane::Music, 3 * SEC, RATE, 0);
+	const int fx = row.add(effect, Lane::Effects, 2 * SEC, RATE, 0), fx2 = row.add(effect, Lane::Effects, 2500 * MS, RATE, 0);
+	auto get = [&](int id) {
+		for (auto &c : row.list())
+			if (c.id == id)
+				return c;
+		return ClipInfo{};
+	};
+	CHECK(first >= 0 && second >= 0 && get(first).end == 3 * SEC && get(second).end == 6 * SEC && row.musicEnd() == 6 * SEC,
+	      "a song stops where the next one starts");
+	CHECK(get(fx).end == 3 * SEC && get(fx2).end == 3500 * MS, "sound effects overlap freely");
+	CHECK(row.move(second, Lane::Music, 5 * SEC, 0) && get(first).end == 4 * SEC && row.move(second, Lane::Music, 3 * SEC, 0),
+	      "moving the next song away gives the first its end back");
+	CHECK(row.trim(second, 5 * SEC, 0) && get(second).end == 5 * SEC && !row.trim(second, 2 * SEC, 4 * SEC),
+	      "a song can be trimmed, but not into the past");
+	row.setVolume(fx2, 0.5f);
+
+	std::lock_guard<std::mutex> l(soundMutex);
+	sound.assign(7 * RATE, 0);
+	std::vector<float> other(sound.size());
+	bool songs = true;
+	for (size_t i = 0; i < sound.size(); i += 480) {
+		float *out[2] = {&sound[i], &other[i]};
+		const int64_t t = (int64_t)i * SEC / RATE;
+		songs = songs && row.mixInto(t, out, 480, RATE, 1, 0.5f) == (t >= SEC && t < 5 * SEC);
+	}
+	const double full = 8000 / 32768.;
+	auto at = [&](double s, double hz) { return std::abs(tone((size_t)(s * RATE), hz)) / full; };
+	auto is = [&](double s, double hz, double want) { return std::fabs(at(s, hz) - want) < 0.02; };
+	CHECK(songs && is(0.9, MUSIC, 0) && is(1.5, MUSIC, 1) && is(2.95, MUSIC, 1) && is(3.1, MUSIC, 1) && is(4.9, MUSIC, 1) &&
+		      is(5.1, MUSIC, 0),
+	      "one song at a time, each at its moment");
+	CHECK(is(1.9, CLIP, 0) && is(2.2, CLIP, 0.5) && is(2.7, CLIP, 0.75) && is(3.2, CLIP, 0.25) && is(3.6, CLIP, 0),
+	      "effects add up, with the track's and their own volume");
+	row.prune(4 * SEC);
+	CHECK(row.list().size() == 1, "sounds long gone are forgotten");
+	sound.clear();
+}
+
+// The number drawn in a small picture, as in onVideo.
+static int64_t numberIn(const SmallPicture &p)
+{
+	int64_t n = 0;
+	for (int b = 0; b < BITS; b++)
+		if ((p.rgb565[size_t(p.height * 32 / H) * p.width + (b * 32 + 16) * p.width / W] >> 5 & 63) > 31)
+			n |= 1ll << b;
+	return n;
+}
+
+static void checkPreviews(Engine &e, int64_t past)
+{
+	int wrong = 0;
+	for (int track : {0, 1})
+		for (bool live : {true, false}) {
+			const auto p = live ? e.livePicture(track) : e.pictureAt(track, past);
+			const int64_t want = live ? (int64_t)os_gettime_ns() : past;
+			if (!p) {
+				wrong++;
+				continue;
+			}
+			const uint16_t c = p->rgb565[size_t(p->height / 2) * p->width + p->width / 2];
+			const bool blue = (c & 31) > (c >> 11);
+			const int64_t age = std::llabs(want - p->ts);
+			if (blue != (track == 1) || std::llabs(t0 + numberIn(*p) * FRAME - p->ts) > FRAME ||
+			    age > (live ? 250 * MS : 200 * MS)) {
+				wrong++;
+				printf("  preview of %d, live %d: blue %d, %.0f ms off, number off by %.0f ms\n", track, live, blue,
+				       age / 1e6, (t0 + numberIn(*p) * FRAME - p->ts) / 1e6);
+			}
+		}
+	CHECK(wrong == 0, "previews show each scene now, and at a moment in the past (%d wrong)", wrong);
+	CHECK(!e.pictureAt(0, e.startedAt() - 2 * SEC), "no preview from before the start");
+}
+
 static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int64_t c3, int64_t c4, int64_t c5,
 		     int64_t c6, int64_t clip)
 {
@@ -428,6 +506,7 @@ int main(int argc, char **argv)
 	writeTone(song, MUSIC, 3); // loops seamlessly
 	writeTone(jingle, CLIP, 1);
 	CHECK(!e.setMusic("/nonexistent.mp3"), "a missing music file is refused");
+	checkClips(song, jingle);
 	std::string error;
 	EngineSettings es;
 	es.delay = (argc > 3 ? atoi(argv[3]) : 5) * SEC;
@@ -455,8 +534,8 @@ int main(int argc, char **argv)
 		CHECK(e.cutAt(c1, 1, "", 0), "cut to the phone, 3 s in the past");
 		CHECK(e.cutAt(onFrame(6 * SEC), 0, "fade_transition", 500 * MS), "fade back home");
 		const int64_t clip = c1 - 300 * MS;
-		CHECK(e.addClip(jingle, clip - SEC / 2) && e.clips().move(e.clips().list()[0].id, clip, e.lockedUntil()), "drop a sound, then drag it");
-		CHECK(!e.addClip(jingle, e.playhead()) && !e.addClip("/nonexistent.mp3", e.liveEdge()), "a sound too late or missing is refused");
+		CHECK(e.addClip(jingle, Lane::Effects, clip - SEC / 2) >= 0 && e.clips().move(e.clips().list()[0].id, Lane::Effects, clip, e.lockedUntil()), "drop a sound, then drag it");
+		CHECK(e.addClip(jingle, Lane::Effects, e.playhead()) < 0 && e.addClip("/nonexistent.mp3", Lane::Music, e.liveEdge()) < 0, "a sound too late or missing is refused");
 		CHECK(e.edl().moveCut(onFrame(6 * SEC), c2, e.lockedUntil()), "drag that fade 0.3 s later");
 		CHECK(!e.cutAt(e.playhead() + 100 * MS, 1, "", 0), "too close to going out is refused");
 		CHECK(!e.cutAt(e.liveEdge(), 7, "", 0), "a scene that doesn't exist is refused");
@@ -469,6 +548,7 @@ int main(int argc, char **argv)
 		CHECK(e.takeMissedScene() == "Not recorded", "clicking a scene that isn't recorded says so");
 		os_sleep_ms(1100);
 		const int64_t c6 = click(a);
+		checkPreviews(e, c3);
 		os_sleep_ms((uint32_t)(es.delay / MS) + 2500);
 		const auto names = e.soundEverywhere();
 		CHECK(names.size() == 1 && names[0] == "Mic/Aux", "the global mic is listed");

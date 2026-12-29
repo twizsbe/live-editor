@@ -13,6 +13,8 @@ constexpr int64_t EDIT_MARGIN = 500 * MS;
 // A hard cut still blends the sound this long, so it doesn't click.
 constexpr int64_t DECLICK = 10 * MS;
 constexpr size_t MIX_FRAMES = 480;
+// The timeline shows this many delays back from now.
+constexpr int HISTORY = 3;
 // OBS draws its output channels in order, each on top of the last. Channel 0
 // is the scene picked in OBS and 1 to 6 are its global audio devices; the last
 // one covers everything.
@@ -104,10 +106,15 @@ bool Engine::start(const std::vector<obs_source_t *> &scenes, EngineSettings set
 			return false;
 		}
 	}
+	std::vector<obs_source_t *> shown;
+	for (auto &t : tracks)
+		shown.push_back(t->scene());
+	auto previews = std::make_unique<Previews>(shown, settings.delay);
 	{
 		std::lock_guard<std::mutex> l(tracksMutex_);
 		tracks_ = std::move(tracks);
 		live_ = std::make_unique<LiveSound>(TOP_CHANNEL);
+		previews_ = std::move(previews);
 	}
 	quit_ = false;
 	startedAt_ = liveEdge();
@@ -153,10 +160,13 @@ void Engine::stop()
 	obs_set_output_source(TOP_CHANNEL, nullptr);
 	dropProgram();
 	std::vector<std::unique_ptr<Track>> tracks;
+	std::unique_ptr<Previews> previews;
 	{
 		std::lock_guard<std::mutex> l(tracksMutex_);
 		tracks.swap(tracks_);
+		previews.swap(previews_);
 	}
+	previews.reset(); // uses the tracks' scenes
 	tracks.clear(); // waits for the audio thread, so live_ is free after this
 	{
 		std::lock_guard<std::mutex> l(tracksMutex_);
@@ -286,9 +296,28 @@ std::vector<std::string> Engine::soundEverywhere() const
 	return live_ ? live_->everywhereNames() : std::vector<std::string>();
 }
 
-bool Engine::addClip(const std::string &path, int64_t start)
+int Engine::addClip(const std::string &path, Lane lane, int64_t start)
 {
-	return running_ && clips_.add(path, start, audio_output_get_sample_rate(obs_get_audio()), lockedUntil());
+	return running_ ? clips_.add(path, lane, start, audio_output_get_sample_rate(obs_get_audio()), lockedUntil())
+			: -1;
+}
+
+SmallPicturePtr Engine::livePicture(int track) const
+{
+	std::lock_guard<std::mutex> l(tracksMutex_);
+	return previews_ ? previews_->live((size_t)track) : nullptr;
+}
+
+SmallPicturePtr Engine::pictureAt(int track, int64_t t) const
+{
+	std::lock_guard<std::mutex> l(tracksMutex_);
+	return previews_ ? previews_->at((size_t)track, t) : nullptr;
+}
+
+size_t Engine::previewBytes() const
+{
+	std::lock_guard<std::mutex> l(tracksMutex_);
+	return previews_ ? previews_->bytes() : 0;
 }
 
 void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
@@ -320,10 +349,15 @@ void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
 		}
 		live_->everywhere().mixInto(t, out, frames, [](size_t) { return 1.0f; });
 	}
-	clips_.mixInto(t, out, frames, rate, musicVolume_);
+	const bool song = clips_.mixInto(t, out, frames, rate, musicVolume_, effectsVolume_);
+	clips_.prune(t - (HISTORY - 1) * settings_.delay);
 	std::lock_guard<std::mutex> l(musicMutex_);
-	if (music_)
-		music_->mixInto(out, frames, musicVolume_);
+	if (music_) {
+		// The looping song makes way for songs on the music track.
+		const float to = song ? 0.0f : musicVolume_.load();
+		music_->mixInto(out, frames, loopVolume_, to);
+		loopVolume_ = to;
+	}
 }
 
 void Engine::mixLoop()
@@ -457,7 +491,7 @@ void Engine::tickProgram()
 		fading_ = false;
 	}
 	setFade(m);
-	edl_.prune(t);
+	edl_.prune(t - (HISTORY - 1) * settings_.delay); // the rest is still on screen
 }
 
 // programMutex_ held. 0 would tell OBS to call the transition off.

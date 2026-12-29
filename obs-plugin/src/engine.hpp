@@ -5,6 +5,7 @@
 #include "edl.hpp"
 #include "live-sound.hpp"
 #include "music.hpp"
+#include "previews.hpp"
 #include "track.hpp"
 #include <functional>
 #include <memory>
@@ -52,10 +53,17 @@ public:
 
 	bool setMusic(const std::string &path); // loops under everything; empty path = none
 	ClipRow &clips() { return clips_; }
-	bool addClip(const std::string &path, int64_t start);
+	int addClip(const std::string &path, Lane lane, int64_t start); // -1 = refused
+	// What a scene shows now, or showed at moment t.
+	SmallPicturePtr livePicture(int track) const;
+	SmallPicturePtr pictureAt(int track, int64_t t) const;
+	size_t previewBytes() const;
+	int onAir() const { return edl_.at(playhead()).to; }
+	int64_t startedAt() const { return startedAt_; }
 	// Sources outside the scenes (mic, desktop) that are delayed as well.
 	std::vector<std::string> soundEverywhere() const;
 	void setMusicVolume(float v) { musicVolume_ = v; }
+	void setEffectsVolume(float v) { effectsVolume_ = v; }
 
 	// Called by the Timeline source.
 	void tickProgram();
@@ -84,6 +92,7 @@ private:
 	mutable std::mutex tracksMutex_;
 	std::vector<std::unique_ptr<Track>> tracks_;
 	std::unique_ptr<LiveSound> live_;
+	std::unique_ptr<Previews> previews_;
 
 	std::mutex programMutex_;
 	obs_source_t *program_ = nullptr;
@@ -96,6 +105,8 @@ private:
 	std::unique_ptr<Music> music_;
 	ClipRow clips_;
 	std::atomic<float> musicVolume_{0.5f};
+	std::atomic<float> effectsVolume_{0.5f};
+	float loopVolume_ = 0; // as last played; mixer thread only
 
 	std::mutex clickMutex_;
 	std::string clickTransition_, missedScene_;

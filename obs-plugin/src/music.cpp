@@ -85,14 +85,14 @@ bool Music::decodeMore()
 	}
 }
 
-void Music::mixInto(float *const *out, size_t frames, float volume)
+void Music::mixInto(float *const *out, size_t frames, float from, float to)
 {
 	while (ok_ && ready_[0].size() - readPos_ < frames)
 		ok_ = decodeMore();
 	const size_t n = std::min(frames, ready_[0].size() - readPos_);
 	for (int ch = 0; ch < 2; ch++)
 		for (size_t i = 0; i < n; i++)
-			out[ch][i] += ready_[ch][readPos_ + i] * volume;
+			out[ch][i] += ready_[ch][readPos_ + i] * (from + (to - from) * float(i) / float(frames));
 	readPos_ += n;
 	if (readPos_ > rate_) {
 		for (auto &r : ready_)

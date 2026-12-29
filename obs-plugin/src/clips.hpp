@@ -1,5 +1,5 @@
-// The audio row: songs and sounds dropped at a moment on the timeline. Each
-// plays once from there, untouched by cuts between scenes.
+// The two audio tracks: files placed at a moment on the timeline, untouched by
+// cuts between scenes.
 #pragma once
 #include "music.hpp"
 #include <memory>
@@ -8,31 +8,49 @@
 
 namespace tl {
 
+// On the music track one song plays at a time: a song stops where the next one
+// begins. Sound effects may overlap each other and the music.
+enum class Lane { Music, Effects };
+
 struct ClipInfo {
 	int id;
+	Lane lane;
 	std::string path;
-	int64_t start, length; // capture time, ns
-	bool playing;
+	int64_t start, end; // capture time, ns; `end` is where it really stops
+	int64_t full;       // length of the whole file
+	float volume;
+	bool started, done;
 };
 
 class ClipRow {
 public:
-	// All return false when it can't be done: the file has no sound, or the
-	// moment is already going out.
-	bool add(const std::string &path, int64_t start, uint32_t rate, int64_t lockedUntil);
-	bool move(int id, int64_t start, int64_t lockedUntil);
+	// Returns the new clip's id, or -1: the file has no sound, or the moment
+	// is already going out.
+	int add(const std::string &path, Lane lane, int64_t start, uint32_t rate, int64_t lockedUntil);
+	bool move(int id, Lane lane, int64_t start, int64_t lockedUntil);
+	bool trim(int id, int64_t end, int64_t lockedUntil);
+	void setVolume(int id, float volume);
 	bool remove(int id); // also stops one that is playing
 	void clear();
 	std::vector<ClipInfo> list() const;
+	int64_t musicEnd() const; // when the last song stops; INT64_MIN = no songs
 
-	// Adds what plays at capture time t.
-	void mixInto(int64_t t, float *const *out, size_t frames, uint32_t rate, float volume);
+	// Adds what plays at capture time t. True if that includes a song.
+	bool mixInto(int64_t t, float *const *out, size_t frames, uint32_t rate, float musicVolume,
+		     float effectsVolume);
+	// Forget clips that ended before t.
+	void prune(int64_t t);
 
 private:
 	struct Clip {
 		ClipInfo info;
+		int64_t wantedEnd; // before the next song cuts it short
+		float playedVolume;
 		std::unique_ptr<Music> sound;
 	};
+	void settle(); // works out every `end`
+	Clip *find(int id);
+
 	mutable std::mutex mutex_;
 	std::vector<Clip> clips_;
 	int nextId_ = 0;

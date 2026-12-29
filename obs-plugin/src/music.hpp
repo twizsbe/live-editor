@@ -23,8 +23,9 @@ public:
 	// Nothing left to play.
 	bool finished() const { return !ok_ && ready_[0].size() == readPos_; }
 	int64_t length() const { return length_; } // ns, as the file states it
-	// Adds the next `frames` samples to both channels of `out`.
-	void mixInto(float *const *out, size_t frames, float volume);
+	// Adds the next `frames` samples to both channels of `out`, going evenly
+	// from volume `from` to volume `to`.
+	void mixInto(float *const *out, size_t frames, float from, float to);
 
 private:
 	bool decodeMore();

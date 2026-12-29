@@ -5,9 +5,9 @@ https://claude.ai/artifact/X4e2Y63afKsriAkj3cXifd
 
 ## Status
 
-Works in OBS 33.0.3: the Timeline panel, delay, cuts, fades, looping song and
-dropped sounds. Built and tested on Linux and Windows with fake cameras. Not
-tried yet with real cameras, at 1080p, or with the NVIDIA encoder.
+Works in OBS 33.0.3: the Timeline panel, delay, cuts, fades, camera previews,
+and music and sound effects tracks. The automatic tests use fake cameras at
+640x360, on Linux and Windows.
 
 Needs OBS 33. On OBS 30 the off-air scenes are recorded without sound.
 
@@ -15,13 +15,21 @@ Needs OBS 33. On OBS 30 the off-air scenes are recorded without sound.
 
 - Tick the scenes to record, set the delay, press Start timeline. Viewers see
   black until the delay has filled up, so start it before going live.
-- The red line is what viewers see now. It stays put; the blocks slide left
-  towards it.
+- The clips stay still. The red line, what viewers see now, moves over them; the
+  dashed line is this moment. When they run out of room the page turns.
+- The small pictures show each camera live. With the mouse on the timeline they
+  show what each camera had at that moment. The large one shows the next shot,
+  or what viewers get at the mouse.
 - Click a scene in OBS as usual. Viewers stay on the timeline, and the click
   becomes a cut on it.
-- To change what already happened: pick a scene in the panel and drag across the
+- To change what already happened: click a camera's picture and drag across the
   part it should cover. Drag block edges to move a cut, right-click to remove it.
-- Drop songs and sound files on the audio row. Cuts don't affect them.
+- Drop files on the Music or Sound effects track, as many as you like. A song
+  stops where the next one starts; effects can overlap. Drag to move, drag the
+  right edge to trim, right-click for volume or to remove. Cuts don't affect them.
+- The Songs and Sound effects boxes keep files ready between streams. Drop files
+  in, then drag them to a track, or double-click to play one at this moment.
+  Right-click a song to loop it whenever no other song plays.
 - Mic and desktop audio from OBS's global settings are delayed too. OBS's audio
   settings are not changed.
 - OBS's preview shows the delayed picture. Studio Mode shows live next to it;
@@ -37,11 +45,13 @@ Needs OBS 33. On OBS 30 the off-air scenes are recorded without sound.
 - `src/pcm-ring.hpp`: sound history, sample-exact. Pure logic.
 - `src/track.*`: records one scene and plays it back late.
 - `src/live-sound.*`: records all sound and blanks it in what OBS sends live.
-- `src/music.*`, `src/clips.*`: the looping song and the dropped sounds. They
-  never hear about cuts.
+- `src/music.*`, `src/clips.*`: the looping song and the two audio tracks.
+  They never hear about cuts.
+- `src/previews.*`: small pictures of every scene, live and looking back.
 - `src/engine.*`: the mixer, the transitions, and the "Timeline" source, which
   sits on OBS's top output channel and covers the live scene.
-- `src/dock.*`: the panel.
+- `src/dock.*`, `src/timeline-view.*`, `src/widgets.*`: the panel, the drawn
+  timeline, and the pictures and sound boxes above it.
 
 Every scene is decoded all the time, not only the one on air, so a cut is
 instant. An edit must land at least 0.5 s before its moment goes out.

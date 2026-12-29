@@ -1,0 +1,552 @@
+#include "timeline-view.hpp"
+#include "engine.hpp"
+#include <QContextMenuEvent>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QFileInfo>
+#include <QMenu>
+#include <QMimeData>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QSlider>
+
+namespace tl {
+
+constexpr double GRAB = 7;      // how close to an edge counts as on it
+constexpr double HEADER = 116;  // track names and volumes
+constexpr double RULER = 39;
+constexpr double SOUND_ROW = 32;
+constexpr double GAP = 5;
+
+QString clockText(int64_t ns)
+{
+	const int64_t s = (ns + SEC / 2) / SEC;
+	return QString("%1:%2").arg(s / 60).arg(s % 60, 2, 10, QChar('0'));
+}
+
+QStringList filesIn(const QMimeData *data)
+{
+	QStringList files;
+	for (const QUrl &url : data->urls()) {
+		const QFileInfo info(url.toLocalFile());
+		if (!info.isDir()) {
+			if (info.exists())
+				files << info.filePath();
+			continue;
+		}
+		for (const QFileInfo &f : QDir(info.filePath()).entryInfoList(QDir::Files, QDir::Name))
+			files << f.filePath();
+	}
+	return files;
+}
+
+QColor TimelineView::colour(int track)
+{
+	static const QColor c[] = {QColor("#e07a5f"), QColor("#3d9970"), QColor("#4a7fd6"), QColor("#c79a2e"),
+				   QColor("#9b6bc9"), QColor("#2a9d9d"), QColor("#c75c8f"), QColor("#7a8450")};
+	return c[size_t(std::max(track, 0)) % std::size(c)];
+}
+
+static QColor laneColour(Lane lane)
+{
+	return lane == Lane::Music ? QColor("#2f9e6e") : QColor("#b8862b");
+}
+
+TimelineView::TimelineView(QWidget *parent) : QWidget(parent)
+{
+	setMouseTracking(true);
+	setAcceptDrops(true);
+	setObjectName("timelineView");
+	auto slider = [this](const char *name, const QString &tip) {
+		auto *s = new QSlider(Qt::Horizontal, this);
+		s->setObjectName(name);
+		s->setRange(0, 100);
+		s->setValue(50);
+		s->setToolTip(tip);
+		return s;
+	};
+	musicVolume = slider("timelineVolume", tr("Volume of the music track"));
+	effectsVolume = slider("timelineEffectsVolume", tr("Volume of the sound effects track"));
+}
+
+void TimelineView::setBrush(int track)
+{
+	brush_ = track;
+	paintFrom_ = NONE;
+	emit brushChanged(track);
+	update();
+}
+
+// ---- Where things are -----------------------------------------------------
+
+QRectF TimelineView::video() const
+{
+	const double below = 2 * (SOUND_ROW + GAP) + 4;
+	return QRectF(HEADER, RULER, width() - HEADER - 8, std::max(30.0, height() - RULER - below));
+}
+
+QRectF TimelineView::row(Lane lane) const
+{
+	const QRectF v = video();
+	const double y = v.bottom() + GAP + (lane == Lane::Music ? 0 : SOUND_ROW + GAP);
+	return QRectF(v.left(), y, v.width(), SOUND_ROW);
+}
+
+Lane TimelineView::laneAt(double y) const
+{
+	return y < row(Lane::Effects).top() - GAP / 2 ? Lane::Music : Lane::Effects;
+}
+
+void TimelineView::resizeEvent(QResizeEvent *)
+{
+	for (Lane l : {Lane::Music, Lane::Effects}) {
+		QSlider *s = l == Lane::Music ? musicVolume : effectsVolume;
+		s->setGeometry(6, int(row(l).top()) + 14, int(HEADER) - 16, 18);
+	}
+}
+
+void TimelineView::newPage()
+{
+	pageStart_ = NONE;
+}
+
+// The page holds twice the delay, so the red line and "happening now" both
+// have room to move. Never turns while something is being dragged.
+void TimelineView::turnPage()
+{
+	const Engine &e = Engine::get();
+	pageLength_ = 2 * e.delay();
+	const int64_t live = e.liveEdge();
+	const bool full = live > pageStart_ + pageLength_ * 97 / 100;
+	if (pageStart_ == NONE || (full && !busy()))
+		pageStart_ = e.playhead() - pageLength_ * 5 / 100;
+}
+
+double TimelineView::xOf(int64_t t) const
+{
+	const QRectF v = video();
+	return v.left() + v.width() * double(t - pageStart_) / double(pageLength_);
+}
+
+int64_t TimelineView::timeAt(double x) const
+{
+	const QRectF v = video();
+	return pageStart_ + int64_t(std::clamp((x - v.left()) / v.width(), 0.0, 1.0) * double(pageLength_));
+}
+
+int64_t TimelineView::hovered() const
+{
+	if (mouse_.x() < video().left() || pageStart_ == NONE)
+		return NONE;
+	const int64_t t = timeAt(mouse_.x());
+	const Engine &e = Engine::get();
+	return t >= e.startedAt() && t < e.liveEdge() ? t : NONE;
+}
+
+int64_t TimelineView::cutNear(double x) const
+{
+	int64_t best = NONE;
+	double dist = GRAB;
+	Engine &e = Engine::get();
+	const auto blocks = e.edl().blocks(std::max(pageStart_, e.startedAt()), e.liveEdge());
+	for (size_t i = 1; i < blocks.size(); i++) {
+		const double d = std::abs(xOf(blocks[i].start) - x);
+		if (d < dist) {
+			dist = d;
+			best = blocks[i].start;
+		}
+	}
+	return best;
+}
+
+// Sound effects that overlap are stacked, so each can still be grabbed.
+std::vector<TimelineView::Drawn> TimelineView::drawnClips() const
+{
+	std::vector<Drawn> out;
+	std::vector<double> levels; // where each level is free again
+	std::vector<size_t> level;
+	auto clips = Engine::get().clips().list();
+	std::sort(clips.begin(), clips.end(), [](const ClipInfo &a, const ClipInfo &b) { return a.start < b.start; });
+	for (auto &c : clips) {
+		const double a = xOf(c.start), b = std::max(a + 8, xOf(c.end));
+		out.push_back({c, QRectF(a, row(c.lane).top() + 1, b - a, SOUND_ROW - 2)});
+		size_t l = 0;
+		if (c.lane == Lane::Effects) {
+			while (l < levels.size() && levels[l] > a)
+				l++;
+			levels.resize(std::max(levels.size(), l + 1));
+			levels[l] = b;
+		}
+		level.push_back(l);
+	}
+	for (size_t i = 0; i < out.size(); i++)
+		if (out[i].clip.lane == Lane::Effects && levels.size() > 1) {
+			const double h = (SOUND_ROW - 2) / double(levels.size());
+			out[i].rect.setTop(out[i].rect.top() + h * double(level[i]));
+			out[i].rect.setHeight(h);
+		}
+	return out;
+}
+
+const TimelineView::Drawn *TimelineView::hit(const std::vector<Drawn> &clips, const QPointF &p) const
+{
+	const Drawn *found = nullptr; // the last one is drawn on top
+	if (p.x() >= video().left())
+		for (auto &d : clips)
+			if (d.rect.contains(p))
+				found = &d;
+	return found;
+}
+
+// ---- Drawing --------------------------------------------------------------
+
+void TimelineView::paintSounds(QPainter &p, const QColor &ink, const QColor &quiet)
+{
+	const auto clips = drawnClips();
+	for (Lane l : {Lane::Music, Lane::Effects}) {
+		const QRectF r = row(l);
+		const bool target = drop_.x() >= 0 && laneAt(drop_.y()) == l;
+		p.setPen(ink);
+		p.drawText(QRectF(8, r.top() - 2, HEADER - 12, 16), Qt::AlignVCenter | Qt::AlignLeft,
+			   l == Lane::Music ? tr("Music") : tr("Sound effects"));
+		p.setPen(QPen(target ? laneColour(l) : quiet, target ? 2 : 1));
+		p.setBrush(Qt::NoBrush);
+		p.drawRoundedRect(r, 4, 4);
+		const bool empty = std::none_of(clips.begin(), clips.end(), [&](const Drawn &d) {
+			return d.clip.lane == l && d.rect.right() > r.left() && d.rect.left() < r.right();
+		});
+		if (empty) {
+			p.setPen(quiet);
+			p.drawText(r.adjusted(8, 0, -8, 0), Qt::AlignVCenter | Qt::AlignLeft,
+				   l == Lane::Effects    ? tr("Drop sound effects here")
+				   : loopName.isEmpty() ? tr("Drop songs here")
+							 : tr("Looping: %1").arg(loopName));
+		}
+	}
+	p.save();
+	p.setClipRect(QRectF(video().left(), 0, video().width(), height()));
+	for (size_t i = 0; i < clips.size(); i++) {
+		const auto &[c, b] = clips[i];
+		QColor fill = laneColour(c.lane);
+		p.setPen(QPen(fill, 1.5));
+		fill.setAlphaF(c.done ? 0.2f : c.id == clip_ ? 0.8f : 0.5f);
+		p.setBrush(fill);
+		p.drawRoundedRect(b, 4, 4);
+		const QString name = QFileInfo(QString::fromStdString(c.path)).completeBaseName();
+		QRectF text = b.intersected(row(c.lane)).adjusted(6, 0, -6, 0);
+		if (text.width() < 30 && c.lane == Lane::Effects) {
+			// Too short to write on: beside it, up to the next sound.
+			double room = 140;
+			for (auto &o : clips)
+				if (o.clip.lane == c.lane && o.rect.left() > b.left())
+					room = std::min(room, o.rect.left() - b.right() - 8);
+			text = QRectF(b.right() + 4, b.top(), room, b.height());
+		}
+		p.setPen(ink);
+		if (text.width() > 16 && b.height() > 12)
+			p.drawText(text, Qt::AlignVCenter | Qt::AlignLeft,
+				   p.fontMetrics().elidedText(name, Qt::ElideRight, int(text.width())));
+	}
+	if (drop_.x() >= video().left()) {
+		const QRectF r = row(laneAt(drop_.y()));
+		p.setPen(QPen(ink, 2));
+		p.drawLine(QPointF(drop_.x(), r.top()), QPointF(drop_.x(), r.bottom()));
+	}
+	p.restore();
+}
+
+void TimelineView::paintEvent(QPaintEvent *)
+{
+	Engine &e = Engine::get();
+	QPainter p(this);
+	p.setRenderHint(QPainter::Antialiasing);
+	if (!e.running())
+		return;
+	turnPage();
+	const QRectF v = video();
+	const QColor ink = palette().color(QPalette::WindowText);
+	QColor quiet = ink;
+	quiet.setAlphaF(0.6f);
+	const auto tracks = e.tracks();
+	auto name = [&](int id) {
+		for (auto &t : tracks)
+			if (t.id == id)
+				return QString::fromStdString(t.name);
+		return QString();
+	};
+	const double playX = xOf(e.playhead()), liveX = xOf(e.liveEdge());
+
+	p.setPen(ink);
+	p.drawText(QRectF(8, v.top(), HEADER - 12, v.height()), Qt::AlignVCenter | Qt::AlignLeft, tr("Cameras"));
+	p.setPen(QPen(quiet, 1));
+	p.setBrush(Qt::NoBrush);
+	p.drawRoundedRect(v, 4, 4);
+
+	auto drawBlock = [&](double x0, double x1, int track, bool fade, double opacity) {
+		QRectF b(x0, v.top(), std::max(1.0, x1 - x0), v.height());
+		QColor c = colour(track);
+		p.setPen(QPen(c, 1.5));
+		c.setAlphaF(float(opacity));
+		p.setBrush(c);
+		p.drawRoundedRect(b.adjusted(1, 0, -1, 0), 4, 4);
+		p.setPen(ink);
+		const QRectF text = b.intersected(v).adjusted(8, 0, -8, 0);
+		if (text.width() > 12)
+			p.drawText(text, Qt::AlignVCenter | Qt::AlignLeft,
+				   p.fontMetrics().elidedText(name(track), Qt::ElideRight, int(text.width())));
+		if (fade) {
+			p.setPen(QPen(ink, 1.5));
+			p.drawLine(QPointF(x0 - 6, v.top()), QPointF(x0 + 6, v.bottom()));
+			p.drawLine(QPointF(x0 + 6, v.top()), QPointF(x0 - 6, v.bottom()));
+		}
+	};
+	p.save();
+	p.setClipRect(v);
+	const int64_t recorded = std::max(e.startedAt(), pageStart_ - SEC);
+	for (auto &b : e.edl().blocks(recorded, e.liveEdge()))
+		drawBlock(xOf(b.start), xOf(b.end), b.track, b.fade && b.start > recorded, 0.45);
+	if (paintFrom_ != NONE && brush_ >= 0 && mouse_.x() >= 0) {
+		const double a = xOf(paintFrom_), b = std::min(mouse_.x(), liveX);
+		drawBlock(std::min(a, b), std::max(a, b), brush_, false, 0.8);
+	}
+	// Gone out, or too late to change: shaded.
+	QColor shade = palette().color(QPalette::Window);
+	shade.setAlphaF(0.55f);
+	p.fillRect(QRectF(v.left(), v.top(), xOf(e.lockedUntil()) - v.left(), v.height()), shade);
+	p.restore();
+
+	paintSounds(p, ink, quiet);
+
+	// Ruler: time since the timeline was started.
+	const int64_t steps[] = {SEC, 5 * SEC, 10 * SEC, 15 * SEC, 30 * SEC, 60 * SEC, 120 * SEC};
+	int64_t step = steps[6];
+	for (int64_t s : steps)
+		if (v.width() * double(s) / double(pageLength_) > 55) {
+			step = s;
+			break;
+		}
+	p.setPen(quiet);
+	for (int64_t t = std::max<int64_t>(0, (pageStart_ - e.startedAt()) / step * step);; t += step) {
+		const double x = xOf(e.startedAt() + t);
+		if (x > v.right())
+			break;
+		if (x < v.left())
+			continue;
+		p.drawLine(QPointF(x, v.top() - 5), QPointF(x, v.top() - 1));
+		p.drawText(QRectF(x - 30, 18, 60, 15), Qt::AlignCenter, clockText(t));
+	}
+
+	// The two moving lines.
+	const double bottom = row(Lane::Effects).bottom();
+	auto line = [&](double x, const QPen &pen, const QString &label) {
+		if (x < v.left() || x > v.right() + 1)
+			return;
+		p.setPen(pen);
+		p.drawLine(QPointF(x, 18), QPointF(x, bottom));
+		const double wide = p.fontMetrics().horizontalAdvance(label) + 4;
+		p.drawText(QRectF(std::clamp(x - wide / 2, 0.0, width() - wide), 0, wide, 18), Qt::AlignCenter, label);
+	};
+	line(liveX, QPen(ink, 1.5, Qt::DashLine), tr("Happening now"));
+	line(playX, QPen(QColor("#e5484d"), 2), tr("Going out now"));
+	if (mouse_.x() >= v.left() && mouse_.x() <= v.right()) {
+		p.setPen(QPen(ink, 1, Qt::DotLine));
+		p.drawLine(QPointF(mouse_.x(), v.top()), QPointF(mouse_.x(), bottom));
+	}
+}
+
+// ---- Mouse ----------------------------------------------------------------
+
+void TimelineView::mousePressEvent(QMouseEvent *ev)
+{
+	Engine &e = Engine::get();
+	const double x = ev->position().x();
+	if (ev->button() != Qt::LeftButton || !e.running() || x < video().left())
+		return;
+	mouse_ = ev->position();
+	if (ev->position().y() > video().bottom() + 2) {
+		const auto clips = drawnClips();
+		const Drawn *d = hit(clips, ev->position());
+		if (!d || d->clip.done)
+			return;
+		// The right edge trims; on a very short sound the whole of it moves.
+		trimming_ = d->rect.width() > 3 * GRAB && d->rect.right() - x < GRAB;
+		if (d->clip.started && !trimming_) {
+			emit refused(tr("That sound is already playing. Right-click it to stop it, "
+					"or drag its right edge to end it sooner."));
+			return;
+		}
+		clip_ = d->clip.id;
+		clipGrab_ = timeAt(x) - d->clip.start;
+		return;
+	}
+	const int64_t cut = cutNear(x);
+	if (cut != NONE)
+		dragging_ = cut;
+	else if (brush_ >= 0)
+		paintFrom_ = std::min(timeAt(x), e.liveEdge());
+	else
+		emit refused(tr("Pick a camera above first, then drag across the part it should cover."));
+}
+
+void TimelineView::mouseMoveEvent(QMouseEvent *ev)
+{
+	mouse_ = ev->position();
+	Engine &e = Engine::get();
+	if (!e.running())
+		return;
+	const int64_t at = timeAt(mouse_.x()), soonest = e.lockedUntil() + 50 * MS;
+	if (dragging_ != NONE) {
+		const int64_t to = std::min(at, e.liveEdge());
+		if (e.edl().moveCut(dragging_, to, e.lockedUntil()))
+			dragging_ = to;
+	}
+	if (clip_ >= 0 && trimming_)
+		e.clips().trim(clip_, std::max(at, soonest), e.lockedUntil());
+	else if (clip_ >= 0)
+		e.clips().move(clip_, laneAt(mouse_.y()), std::max(at - clipGrab_, soonest), e.lockedUntil());
+	if (mouse_.y() > video().bottom() + 2) {
+		const auto clips = drawnClips();
+		const Drawn *d = hit(clips, mouse_);
+		const bool edge = d && d->rect.width() > 3 * GRAB && d->rect.right() - mouse_.x() < GRAB;
+		setCursor(trimming_ || edge ? Qt::SizeHorCursor : d ? Qt::SizeAllCursor : Qt::ArrowCursor);
+		setToolTip(d ? QString("%1  (%2)").arg(QFileInfo(QString::fromStdString(d->clip.path)).fileName(),
+						       clockText(d->clip.end - d->clip.start))
+			     : QString());
+	} else {
+		setToolTip({});
+		setCursor(dragging_ != NONE || cutNear(mouse_.x()) != NONE ? Qt::SizeHorCursor
+			  : brush_ >= 0                                    ? Qt::CrossCursor
+									   : Qt::ArrowCursor);
+	}
+	update();
+}
+
+void TimelineView::mouseReleaseEvent(QMouseEvent *ev)
+{
+	if (ev->button() != Qt::LeftButton)
+		return;
+	const int64_t from = paintFrom_;
+	dragging_ = paintFrom_ = NONE;
+	clip_ = -1;
+	trimming_ = false;
+	Engine &e = Engine::get();
+	if (from == NONE || !e.running())
+		return;
+	int64_t a = from, b = std::min(timeAt(ev->position().x()), e.liveEdge());
+	if (a > b)
+		std::swap(a, b);
+	if (xOf(b) - xOf(a) < 4) {
+		emit refused(tr("Drag across the timeline to say how long the camera should last."));
+		return;
+	}
+	Cut c;
+	c.track = brush_;
+	c.transition = duration > 0 ? transition : "";
+	c.duration = c.transition.empty() ? 0 : duration;
+	// Dragged into the part that is already going out: start as early as allowed.
+	a = std::max(a, e.lockedUntil() + c.duration / 2 + 50 * MS);
+	if (b <= a || !e.edl().setRange(a, b, c, e.lockedUntil()))
+		emit refused(tr("Too late to change that part, it is already going out."));
+	update();
+}
+
+void TimelineView::contextMenuEvent(QContextMenuEvent *ev)
+{
+	Engine &e = Engine::get();
+	if (!e.running() || ev->pos().x() < video().left())
+		return;
+	QMenu menu(this);
+	if (ev->pos().y() > video().bottom() + 2) {
+		const auto clips = drawnClips();
+		const Drawn *d = hit(clips, ev->pos());
+		if (!d)
+			return;
+		QAction *remove = menu.addAction(d->clip.started && !d->clip.done ? tr("Stop this sound")
+										  : tr("Remove this sound"));
+		QMenu *loudness = menu.addMenu(tr("Volume"));
+		for (int percent : {25, 50, 75, 100, 150, 200}) {
+			QAction *a = loudness->addAction(QString("%1%").arg(percent));
+			a->setData(percent);
+			a->setCheckable(true);
+			a->setChecked(int(d->clip.volume * 100 + 0.5f) == percent);
+		}
+		QAction *picked = menu.exec(ev->globalPos());
+		if (picked == remove)
+			e.clips().remove(d->clip.id);
+		else if (picked)
+			e.clips().setVolume(d->clip.id, picked->data().toFloat() / 100);
+		update();
+		return;
+	}
+	const int64_t cut = cutNear(ev->pos().x());
+	QAction *remove = menu.addAction(tr("Remove this cut"));
+	remove->setEnabled(cut != NONE);
+	if (menu.exec(ev->globalPos()) == remove && !e.edl().removeCut(cut, e.lockedUntil()))
+		emit refused(tr("Too late to remove that cut, it is already going out."));
+	update();
+}
+
+void TimelineView::leaveEvent(QEvent *)
+{
+	mouse_ = {-1, -1};
+	update();
+}
+
+// ---- Files dragged in -----------------------------------------------------
+
+// Always "copy": taking Windows' proposed "move" could delete the original.
+static void acceptCopy(QDropEvent *ev)
+{
+	ev->setDropAction(Qt::CopyAction);
+	ev->accept();
+}
+
+void TimelineView::dragEnterEvent(QDragEnterEvent *ev)
+{
+	if (Engine::get().running() && ev->mimeData()->hasUrls())
+		acceptCopy(ev);
+}
+
+void TimelineView::dragMoveEvent(QDragMoveEvent *ev)
+{
+	drop_ = ev->position();
+	acceptCopy(ev);
+	update();
+}
+
+void TimelineView::dragLeaveEvent(QDragLeaveEvent *)
+{
+	drop_ = {-1, -1};
+	update();
+}
+
+// Several files dropped together play one after the other.
+void TimelineView::dropEvent(QDropEvent *ev)
+{
+	drop_ = {-1, -1};
+	acceptCopy(ev);
+	Engine &e = Engine::get();
+	const QStringList files = filesIn(ev->mimeData());
+	blog(LOG_INFO, "[timeline] %d file(s) dropped on the timeline", int(files.size()));
+	if (!e.running())
+		return;
+	if (files.isEmpty()) {
+		emit refused(tr("That's a link, not a file on this computer. Download the sound first, then drop the file."));
+		return;
+	}
+	const Lane lane = laneAt(ev->position().y());
+	int64_t t = std::max(timeAt(ev->position().x()), e.lockedUntil() + SEC);
+	for (const QString &path : files) {
+		const int id = e.addClip(path.toStdString(), lane, t);
+		if (id < 0) {
+			emit refused(tr("OBS can't play \"%1\" as sound.").arg(QFileInfo(path).fileName()));
+			continue;
+		}
+		for (auto &c : e.clips().list())
+			if (c.id == id)
+				t += c.full;
+	}
+	update();
+}
+
+} // namespace tl
