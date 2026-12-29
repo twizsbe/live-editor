@@ -728,6 +728,18 @@ static void checkFootage(Engine &e, const video_scale_info &conv)
 	CHECK(e.edl().setRange(c1, c2, cut, e.lockedUntil()) && phone().start == c1 && phone().end == c2, "put the phone on for 1.5 s");
 	CHECK(e.moveBlock(phone(), by) && phone().track < 0, "drag it away: the other camera fills its place");
 	CHECK(e.putBack(e.clips().list().back().id) && phone().start == c1 && phone().end == c2, "put it back where it was");
+	{
+		// In two pieces: the second one leaves what happened to the first one's place alone.
+		CHECK(e.moveBlock(phone(), by), "move it again, to split it");
+		const int one = e.clips().list().back().id, two = e.splitClip(one, c1 + by + SEC);
+		CHECK(two >= 0 && e.putBack(one) && phone().start == c1 && std::llabs(phone().end - c1 - SEC) < MS, "put back only the first piece");
+		Cut home;
+		home.track = HOME;
+		CHECK(e.edl().setRange(c1, c1 + SEC, home, e.lockedUntil()) && e.putBack(two) && std::llabs(phone().start - c1 - SEC) < MS &&
+			      phone().end == c2,
+		      "then the second, on its own");
+		e.edl().setRange(c1, c2, cut, e.lockedUntil());
+	}
 	CHECK(e.moveBlock(phone(), by), "and drag it away again");
 	CHECK(e.addFootage(PHONE, e.playhead() - 60 * SEC, e.playhead(), e.liveEdge()) < 0, "footage no longer in memory is refused");
 	Review *r = e.review();

@@ -15,8 +15,6 @@ namespace tl {
 // Decode this far ahead of playback, so a slow frame never shows.
 constexpr int64_t DECODE_AHEAD = 200 * MS;
 constexpr size_t MAX_PICTURES = 16;
-// Decoded packets are kept this long, so there is always a keyframe before the
-// playhead for review to start from.
 
 // ---------------------------------------------------------------------------
 // "Tap": a private source wrapped around the scene. OBS renders it into its

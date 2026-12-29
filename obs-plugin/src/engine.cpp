@@ -466,11 +466,10 @@ bool Engine::putBack(int clip)
 		back.track = c.footage->track;
 		// All of it, or if it was split just this piece.
 		int64_t from = c.footage->from, to = from + c.footage->length;
-		for (auto &o : clips_.list())
-			if (o.id != c.id && o.footage == c.footage) {
-				from = c.footage->from + c.offset;
-				to = from + c.end - c.start;
-			}
+		if (c.piece) {
+			from += c.offset;
+			to = from + c.end - c.start;
+		}
 		if (c.started || !edl_.setRange(from, to, back, lockedUntil()))
 			return false;
 		clips_.remove(clip);

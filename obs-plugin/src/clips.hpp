@@ -29,6 +29,7 @@ struct ClipInfo {
 	FootagePtr footage;
 	int64_t offset = 0; // how far into the file it starts
 	int64_t fadeIn = 0, fadeOut = 0; // of its sound
+	bool piece = false;  // of one that was split
 	bool joined = false; // the same file simply goes on after it
 	int64_t origin() const { return start - offset; } // where the whole file would start
 	float gain(int64_t t) const; // what the fades do at t

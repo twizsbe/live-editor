@@ -129,6 +129,7 @@ int ClipRow::split(int id, int64_t at, uint32_t rate, int64_t lockedUntil)
 	}
 	if (!c || c->info.done || at <= lockedUntil || at < c->info.start + SHORTEST || at > c->info.end - SHORTEST)
 		return -1;
+	c->info.piece = true;
 	ClipInfo second = c->info;
 	second.id = nextId_++;
 	second.offset += at - second.start;
