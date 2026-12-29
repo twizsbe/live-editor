@@ -603,7 +603,7 @@ void TimelineView::cameraMenu(QContextMenuEvent *ev)
 			emit refused(tr("Too late to remove that cut, it is already going out."));
 	}
 	for (auto &[action, track] : others)
-		if (picked == action && e.addFootage(track, b.start, b.end, std::max(b.end, e.lockedUntil() + 100 * MS)) < 0)
+		if (picked == action && e.addFootage(track, std::max(b.start, e.playhead()), b.end, std::max(b.end, e.lockedUntil() + 100 * MS)) < 0)
 			emit refused(tr("That part can't be shown again. It is too short, or it has just gone out."));
 	update();
 }
@@ -622,7 +622,7 @@ void TimelineView::contextMenuEvent(QContextMenuEvent *ev)
 	}
 	QMenu menu(this);
 	const bool video = d->clip.lane == Lane::Video || d->clip.footage, playing = d->clip.started && !d->clip.done;
-	QAction *remove = menu.addAction(video ? playing ? tr("Stop this video") : tr("Remove this video")
+	QAction *remove = menu.addAction(video ? playing ? tr("Stop this part") : tr("Remove this part")
 					 : playing ? tr("Stop this sound")
 						   : tr("Remove this sound"));
 	QAction *keep = video && d->clip.hasSound ? menu.addAction(tr("Keep live sound on under it")) : nullptr;

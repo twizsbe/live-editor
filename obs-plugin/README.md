@@ -29,6 +29,11 @@ Needs OBS 33. On OBS 30 the off-air scenes are recorded without sound.
   becomes a cut on it.
 - To change what already happened: click a camera's picture and drag across the
   part it should cover. Drag block edges to move a cut, right-click to remove it.
+- To move a part: drag its block. Its picture and sound go along, and the camera
+  before or after it fills the old place. Right-click a block to split it, or to go
+  back and show another camera's side of the same moment right after it.
+  Right-click a moved part to put it back, remove it or change its volume. Only what hasn't gone
+  out yet can be moved, and a moved part covers what the cameras saw at its new place.
 - Drop files on the Music or Sound effects track, as many as you like. A song
   stops where the next one starts; effects can overlap. Drag to move, drag the
   right edge to trim, right-click for volume or to remove. Cuts don't affect them.
