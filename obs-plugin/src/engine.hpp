@@ -44,6 +44,7 @@ public:
 	int64_t playhead() const;    // capture time of what goes out now
 	int64_t untilOnAir() const;  // time until the first recorded picture goes out
 	int64_t lockedUntil() const; // edits must come after this
+	int64_t rewindLimit() const; // the oldest moment that can still be played or used
 	std::vector<TrackInfo> tracks() const;
 
 	Edl &edl() { return edl_; }
@@ -59,6 +60,7 @@ public:
 	int addClip(const std::string &path, Lane lane, int64_t start); // -1 = refused
 	// Takes what `track` recorded in [from, to) and has it go out from
 	// `start`. The cameras' own order isn't changed. -1 = refused.
+	int splitClip(int id, int64_t at); // the second part's id, or -1
 	int addFootage(int track, int64_t from, int64_t to, int64_t start, bool moved = false);
 	// Moves a block of the cameras' track by `by`; another camera fills the
 	// place it leaves. A part that has gone out stays.

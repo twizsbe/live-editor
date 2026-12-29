@@ -17,6 +17,7 @@ namespace tl {
 constexpr int64_t LEAD = 150 * MS; // sound is handed over this far ahead
 constexpr size_t FRAMES = 480;
 constexpr int WIDTH = 960;
+constexpr int64_t AHEAD = 100 * MS; // pictures are ready this early while playing
 
 // ---------------------------------------------------------------------------
 
@@ -200,18 +201,20 @@ void Review::mixClips(int64_t t, float *const *out, size_t frames, uint32_t rate
 			continue;
 		auto it = clipSounds_.find(c.id);
 		Playing p;
-		if (it != clipSounds_.end() && it->second.start == c.start && std::llabs(it->second.next - t) < 5 * MS) {
+		if (it != clipSounds_.end() && it->second.origin == c.origin() && std::llabs(it->second.next - t) < 5 * MS) {
 			p = std::move(it->second);
 		} else {
 			p.sound = std::make_unique<Music>(c.media(), rate, false);
-			p.start = c.start;
-			p.sound->skipTo(t - c.start);
+			p.origin = c.origin();
+			p.sound->skipTo(std::max(t, c.start) - c.origin());
 		}
 		const size_t skip = c.start > t ? (size_t)((c.start - t) * rate / SEC) : 0;
 		float *at[2] = {out[0] + skip, out[1] + skip};
 		const float share = c.lane == Lane::Footage ? host_.clips->footageShare(t) : 1.0f;
 		const float v = share * c.volume * host_.volume(c.lane);
-		p.sound->mixInto(at, frames - skip, v, c.end <= end ? 0.0f : v);
+		const size_t n = c.end <= end && c.joined ? std::min(frames, (size_t)((c.end - t) * rate / SEC)) : frames;
+		p.sound->mixInto(at, n - std::min(n, skip), v * c.gain(std::max(t, c.start)),
+				 c.end <= end && !c.joined ? 0.0f : v * c.gain(end));
 		p.next = end;
 		still[c.id] = std::move(p);
 	}
@@ -232,6 +235,8 @@ void Review::lookAtFile(int track, int64_t t, const Media &media, int64_t start)
 		std::lock_guard<std::mutex> l(mutex_);
 		if (track == wantTrack_ && t == wantTime_ && start == wantStart_)
 			return;
+		if (track == wantTrack_ && start != wantStart_)
+			seen_.clear(); // the video was moved
 		wantTrack_ = track;
 		wantTime_ = t;
 		wantStart_ = start;
@@ -244,7 +249,20 @@ void Review::lookAtFile(int track, int64_t t, const Media &media, int64_t start)
 SmallPicturePtr Review::seen(int track, int64_t t) const
 {
 	std::lock_guard<std::mutex> l(mutex_);
-	return seen_ && seenTrack_ == track && std::llabs(seen_->ts - t) < 150 * MS ? seen_ : nullptr;
+	SmallPicturePtr best;
+	for (auto &s : seen_)
+		if (s.track == track && s.picture->ts <= t + MS && s.picture->ts > t - 150 * MS && (!best || s.picture->ts >= best->ts))
+			best = s.picture;
+	return best;
+}
+
+void Review::put(int track, SmallPicturePtr p)
+{
+	if (!p)
+		return;
+	seen_.push_back({track, std::move(p)});
+	if (seen_.size() > 12)
+		seen_.pop_front();
 }
 
 SmallPicturePtr Review::fromFile(const Media &media, int64_t start, int64_t t)
@@ -309,6 +327,30 @@ bool Review::decode(Decoder &d, int track, int64_t t, size_t most)
 	return packets.size() <= most;
 }
 
+SmallPicturePtr Review::shown(Decoder &d)
+{
+	if (!d.fresh)
+		return nullptr;
+	d.fresh = false;
+	AVFrame *last = d.last;
+	auto pic = std::make_shared<SmallPicture>();
+	pic->ts = last->pts;
+	pic->width = std::min(WIDTH, last->width);
+	pic->height = std::max(2, pic->width * last->height / last->width & ~1);
+	pic->bgrx.resize(size_t(pic->width) * pic->height * 4);
+	sws_ = sws_getCachedContext(sws_, last->width, last->height, (AVPixelFormat)last->format, pic->width, pic->height,
+				    AV_PIX_FMT_BGR0, SWS_BILINEAR, nullptr, nullptr, nullptr);
+	obs_video_info ovi;
+	if (obs_get_video_info(&ovi))
+		sws_setColorspaceDetails(sws_, sws_getCoefficients(ovi.colorspace == VIDEO_CS_601 ? SWS_CS_ITU601 : SWS_CS_ITU709),
+					 ovi.range == VIDEO_RANGE_FULL, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+	uint8_t *dst[4] = {pic->bgrx.data()};
+	int stride[4] = {pic->width * 4};
+	sws_scale(sws_, last->data, last->linesize, 0, last->height, dst, stride);
+	av_frame_unref(last);
+	return pic;
+}
+
 void Review::pictureLoop()
 {
 	packet_ = av_packet_alloc();
@@ -330,49 +372,33 @@ void Review::pictureLoop()
 			if (coming >= 0 && coming != want)
 				decode(next_, coming, cut, 3);
 			l.lock();
-			if (pic) {
-				seen_ = pic;
-				seenTrack_ = want;
-			}
+			put(want, pic);
 			continue;
 		}
 		l.unlock();
 		file_.reset();
 		if (want != now_.track && want == next_.track && next_.decoded <= t && next_.decoded > t - SEC)
 			std::swap(now_, next_);
-		decode(now_, want, t, SIZE_MAX);
-		const int64_t decoded = now_.decoded;
-		AVFrame *last = now_.last;
-		std::shared_ptr<SmallPicture> pic;
-		if (now_.fresh) {
-			pic = std::make_shared<SmallPicture>();
-			pic->ts = last->pts;
-			pic->width = std::min(WIDTH, last->width);
-			pic->height = std::max(2, pic->width * last->height / last->width & ~1);
-			pic->bgrx.resize(size_t(pic->width) * pic->height * 4);
-			sws_ = sws_getCachedContext(sws_, last->width, last->height, (AVPixelFormat)last->format, pic->width,
-						    pic->height, AV_PIX_FMT_BGR0, SWS_BILINEAR, nullptr, nullptr, nullptr);
-			obs_video_info ovi;
-			if (obs_get_video_info(&ovi))
-				sws_setColorspaceDetails(sws_,
-							 sws_getCoefficients(ovi.colorspace == VIDEO_CS_601 ? SWS_CS_ITU601
-													    : SWS_CS_ITU709),
-							 ovi.range == VIDEO_RANGE_FULL, sws_getCoefficients(SWS_CS_DEFAULT), 1,
-							 0, 1 << 16, 1 << 16);
-			uint8_t *dst[4] = {pic->bgrx.data()};
-			int stride[4] = {pic->width * 4};
-			sws_scale(sws_, last->data, last->linesize, 0, last->height, dst, stride);
-			av_frame_unref(last);
-			now_.fresh = false;
+		std::vector<SmallPicturePtr> pics;
+		const bool playing = playing_;
+		if (!playing || now_.track != want || now_.decoded < t || now_.decoded > t + 2 * AHEAD) {
+			decode(now_, want, t, SIZE_MAX);
+			pics.push_back(shown(now_));
 		}
+		// Playing: the next few too, so each is there the moment it is due.
+		for (int i = 0; playing && i < 5; i++) {
+			const int64_t before = now_.decoded;
+			if (before == NONE || before >= t + AHEAD || (decode(now_, want, t + AHEAD, 1), now_.decoded == before))
+				break;
+			pics.push_back(shown(now_));
+		}
+		const int64_t decoded = now_.decoded;
 		// A few pictures at a time, so the ones on screen keep coming.
 		if (coming >= 0 && coming != want)
 			decode(next_, coming, cut, 3);
 		l.lock();
-		if (pic) {
-			seen_ = pic;
-			seenTrack_ = want;
-		}
+		for (auto &p : pics)
+			put(want, std::move(p));
 		// Just recorded, still on its way through the encoder: ask again.
 		if (!wanted_ && !quit_ && (decoded == NONE || decoded < t - 50 * MS)) {
 			wake_.wait_for(l, std::chrono::milliseconds(100));

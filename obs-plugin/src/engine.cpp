@@ -46,6 +46,11 @@ int64_t Engine::lockedUntil() const
 	return playhead() + EDIT_MARGIN;
 }
 
+int64_t Engine::rewindLimit() const
+{
+	return std::max(playhead() - REWIND + 2 * SEC, startedAt_);
+}
+
 Track *Engine::find(int id) const
 {
 	for (auto &t : tracks_)
@@ -332,7 +337,7 @@ void Engine::audioTick(int track)
 				return r->audibleAt((int64_t)obs_source_get_audio_timestamp(source)) && s.capturedBy(source);
 			};
 	}
-	live->collect(scenes, playhead() - 2 * SEC, leaveOut);
+	live->collect(scenes, playhead() - REWIND, leaveOut);
 }
 
 std::string Engine::playReview(int64_t from)
@@ -345,7 +350,7 @@ std::string Engine::playReview(int64_t from)
 		speakers_ = speakers;
 		heard_ = review_.get();
 	}
-	review_->play(std::clamp(from, std::max(playhead() + 300 * MS, startedAt_), liveEdge() - 300 * MS));
+	review_->play(std::clamp(from, rewindLimit(), std::max(rewindLimit(), liveEdge() - 300 * MS)));
 
 	struct Search {
 		const Speakers &speakers;
@@ -383,6 +388,11 @@ int Engine::addClip(const std::string &path, Lane lane, int64_t start)
 {
 	return running_ ? clips_.add(path, lane, start, audio_output_get_sample_rate(obs_get_audio()), lockedUntil())
 			: -1;
+}
+
+int Engine::splitClip(int id, int64_t at)
+{
+	return clips_.split(id, at, audio_output_get_sample_rate(obs_get_audio()), lockedUntil());
 }
 
 int Engine::addFootage(int track, int64_t from, int64_t to, int64_t start, bool moved)
@@ -454,8 +464,13 @@ bool Engine::putBack(int clip)
 			continue;
 		Cut back;
 		back.track = c.footage->track;
-		const int64_t from = c.footage->from;
-		if (c.started || !edl_.setRange(from, from + c.footage->length, back, lockedUntil()))
+		// All of it, or if it was split just this piece.
+		int64_t from = c.footage->from, to = from + c.footage->length;
+		if (c.piece) {
+			from += c.offset;
+			to = from + c.end - c.start;
+		}
+		if (c.started || !edl_.setRange(from, to, back, lockedUntil()))
 			return false;
 		clips_.remove(clip);
 		return true;
@@ -686,8 +701,8 @@ void Engine::tickVideo(int64_t t)
 	int64_t next = 0;
 	const bool playing = clips_.videoAt(t, now), soon = clips_.videoAfter(t, t + 3 * SEC, coming, next);
 	auto wanted = [&](const Video &v) {
-		return (playing && v.id == now.id && v.start == now.start && v.from <= t) ||
-		       (soon && v.id == coming.id && v.start == coming.start && v.from == next);
+		return (playing && v.id == now.id && v.start == now.origin() && v.from <= t) ||
+		       (soon && v.id == coming.id && v.start == coming.origin() && v.from == next);
 	};
 	for (auto it = videos_.begin(); it != videos_.end();) {
 		if (wanted(*it)) {
@@ -704,9 +719,9 @@ void Engine::tickVideo(int64_t t)
 	}
 	auto open = [&](const ClipInfo &c, int64_t from) {
 		for (auto &v : videos_)
-			if (v.id == c.id && v.start == c.start && (v.from == from || from <= t))
+			if (v.id == c.id && v.start == c.origin() && (v.from == from || from <= t))
 				return;
-		videos_.push_back({c.id, c.start, from, std::make_unique<VideoPlayer>(c.media(), from - c.start), {}, nullptr});
+		videos_.push_back({c.id, c.origin(), from, std::make_unique<VideoPlayer>(c.media(), from - c.origin()), {}, nullptr});
 	};
 	if (playing)
 		open(now, t);

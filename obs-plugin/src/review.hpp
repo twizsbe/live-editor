@@ -7,6 +7,7 @@
 #include "track.hpp"
 #include "video-file.hpp"
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <map>
 #include <thread>
@@ -61,7 +62,7 @@ public:
 private:
 	struct Playing {
 		std::unique_ptr<Music> sound;
-		int64_t start, next;
+		int64_t origin, next;
 	};
 	void soundLoop(int64_t from);
 	void mixClips(int64_t t, float *const *out, size_t frames, uint32_t rate);
@@ -76,6 +77,7 @@ private:
 	// Decodes up to t, at most `most` pictures. True once it got there.
 	bool decode(Decoder &d, int track, int64_t t, size_t most);
 	static void close(Decoder &d);
+	SmallPicturePtr shown(Decoder &d); // the picture just decoded, if it is new
 	SmallPicturePtr fromFile(const Media &media, int64_t start, int64_t t);
 
 	Host host_;
@@ -88,13 +90,18 @@ private:
 
 	mutable std::mutex mutex_;
 	std::condition_variable wake_;
-	int wantTrack_ = -1, seenTrack_ = -1;
+	int wantTrack_ = -1;
 	int64_t wantTime_ = 0, wantStart_ = 0;
 	int nextTrack_ = -1;
 	int64_t nextCut_ = 0;
 	Media wantFile_{""}; // empty = a camera
 	bool wanted_ = false;
-	SmallPicturePtr seen_;
+	struct Seen {
+		int track;
+		SmallPicturePtr picture;
+	};
+	std::deque<Seen> seen_; // the latest, some a little ahead of time
+	void put(int track, SmallPicturePtr p); // mutex_ held
 
 	std::unique_ptr<VideoReader> file_; // picture thread only
 	Media fileOpen_{""};
