@@ -89,7 +89,8 @@ LiveSound::LiveSound(uint32_t ownChannel)
 {
 }
 
-void LiveSound::collect(const std::vector<Scene> &scenes, int64_t dropBefore)
+void LiveSound::collect(const std::vector<Scene> &scenes, int64_t dropBefore,
+			const std::function<bool(obs_source_t *)> &leaveOut)
 {
 	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
 	const size_t channels = audio_output_get_channels(obs_get_audio());
@@ -103,14 +104,22 @@ void LiveSound::collect(const std::vector<Scene> &scenes, int64_t dropBefore)
 		roots.push_back(s);
 		findSound(i == 0 ? live : global, s);
 	}
-	record(everywhere_, global, {}, rate);
+	Sources skipped; // borrowed from `global`
+	for (auto *s : global)
+		if (leaveOut && leaveOut(s))
+			skipped.push_back(s);
+	record(everywhere_, global, skipped, rate);
 	everywhere_.dropBefore(dropBefore);
 
 	for (auto &scene : scenes) {
 		Sources own;
 		findSound(own, scene.source);
 		// A mic that is also set up globally would be heard twice.
-		record(*scene.sound, own, global, rate);
+		Sources except = global;
+		for (auto *s : own)
+			if (leaveOut && leaveOut(s))
+				except.push_back(s);
+		record(*scene.sound, own, except, rate);
 		scene.sound->dropBefore(dropBefore);
 		for (auto *s : own)
 			addIfSound(live, s);

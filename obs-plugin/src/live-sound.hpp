@@ -9,6 +9,7 @@
 // the user's audio setup is changed, so nothing needs undoing after a crash.
 #pragma once
 #include "pcm-ring.hpp"
+#include <functional>
 #include <obs-module.h>
 #include <string>
 #include <vector>
@@ -24,7 +25,9 @@ public:
 	// `ownChannel` is the OBS output channel the timeline plays on.
 	explicit LiveSound(uint32_t ownChannel);
 	// Audio thread, after OBS has rendered all sources of all `scenes`.
-	void collect(const std::vector<Scene> &scenes, int64_t dropBefore);
+	// `leaveOut` picks sources to blank but not record.
+	void collect(const std::vector<Scene> &scenes, int64_t dropBefore,
+		     const std::function<bool(obs_source_t *)> &leaveOut);
 	// Mic, desktop and the like: heard whichever scene is shown.
 	const PcmRing &everywhere() const { return everywhere_; }
 	std::vector<std::string> everywhereNames() const;

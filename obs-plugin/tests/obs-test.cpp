@@ -31,10 +31,10 @@ using namespace tl;
 constexpr int W = 640, H = 360, FPS = 30, RATE = 48000, BITS = 20;
 constexpr int64_t FRAME = SEC / FPS;
 // Home, phone, a scene that is not recorded, a mic set up in OBS's global audio,
-// and a mic that is in both scenes.
-enum { HOME, PHONE, SECRET, GLOBAL_MIC, SHARED_MIC, VOICES };
-constexpr double TONE[VOICES] = {1000, 2000, 7000, 3000, 4000};
-constexpr double LOUD[VOICES] = {0.25, 0.25, 0.25, 0.1, 0.1};
+// a mic that is in both scenes, and desktop audio, which hears the review.
+enum { HOME, PHONE, SECRET, GLOBAL_MIC, SHARED_MIC, DESKTOP, VOICES };
+constexpr double TONE[VOICES] = {1000, 2000, 7000, 3000, 4000, 8000};
+constexpr double LOUD[VOICES] = {0.25, 0.25, 0.25, 0.1, 0.1, 0.1};
 constexpr double MUSIC = 5000, CLIP = 6000;
 static int64_t t0;
 static int failures = 0;
@@ -124,13 +124,16 @@ static void registerCam()
 	m.video_render = nullptr;
 	m.get_width = m.get_height = nullptr;
 	obs_register_source(&m);
+	static obs_source_info d = m;
+	d.id = "test_output_capture";
+	obs_register_source(&d);
 }
 
-static obs_source_t *mic(const char *name, int which)
+static obs_source_t *mic(const char *name, int which, const char *type = "test_mic")
 {
 	obs_data_t *s = obs_data_create();
 	obs_data_set_int(s, "which", which);
-	obs_source_t *m = obs_source_create("test_mic", name, s, nullptr);
+	obs_source_t *m = obs_source_create(type, name, s, nullptr);
 	obs_data_release(s);
 	return m;
 }
@@ -159,6 +162,7 @@ static uint32_t lagged = 0; // pictures OBS itself was too slow to draw
 static std::vector<Shot> shots;
 static std::vector<float> sound;
 static int64_t soundStart = 0;
+static int64_t reviewFrom = 0, reviewTo = 0; // when the review was playing
 static std::mutex soundMutex;
 
 static void onVideo(void *, video_data *f)
@@ -249,6 +253,17 @@ static void checkClips(const char *song, const char *effect)
 	      "one song at a time, each at its moment");
 	CHECK(is(1.9, CLIP, 0) && is(2.2, CLIP, 0.5) && is(2.7, CLIP, 0.75) && is(3.2, CLIP, 0.25) && is(3.6, CLIP, 0),
 	      "effects add up, with the track's and their own volume");
+	{
+		Music late(song, RATE, false);
+		late.skipTo(1234 * MS);
+		std::vector<float> l2(480), r2(480);
+		float *out[2] = {l2.data(), r2.data()};
+		late.mixInto(out, 480, 1, 1);
+		double off = 0;
+		for (int i = 0; i < 480; i++)
+			off = std::max(off, std::fabs(l2[i] - 8000 / 32768. * sin(2 * M_PI * MUSIC * (i + 1234 * RATE / 1000) / RATE)));
+		CHECK(off < 0.001, "a song can be reviewed from any point, to the sample (off by %.4f)", off);
+	}
 	row.prune(4 * SEC);
 	CHECK(row.list().size() == 1, "sounds long gone are forgotten");
 	sound.clear();
@@ -262,6 +277,75 @@ static int64_t numberIn(const SmallPicture &p)
 		if ((p.rgb565[size_t(p.height * 32 / H) * p.width + (b * 32 + 16) * p.width / W] >> 5 & 63) > 31)
 			n |= 1ll << b;
 	return n;
+}
+
+// The second playhead: what the editor hears and sees, away from the stream.
+static std::vector<float> heard;
+static int64_t heardStart = 0;
+
+static void checkReview(Engine &e, int64_t phoneBeep, int64_t shown)
+{
+	reviewFrom = (int64_t)os_gettime_ns();
+	CHECK(e.playReview(phoneBeep - 300 * MS) == "Desktop Audio", "it is known that desktop audio would record the review");
+	Review *r = e.review();
+	auto listen = [](void *, obs_source_t *, const audio_data *a, bool) {
+		if (heard.empty())
+			heardStart = (int64_t)a->timestamp;
+		const float *p = (const float *)a->data[0];
+		heard.insert(heard.end(), p, p + a->frames);
+	};
+	for (int only : {-1, (int)HOME, (int)PHONE}) {
+		r->pause();
+		r->listenTo(only);
+		heard.clear();
+		obs_source_add_audio_capture_callback(r->speaker(), listen, nullptr);
+		e.playReview(phoneBeep - 300 * MS);
+		const int64_t early = r->position() - (phoneBeep - 300 * MS);
+		os_sleep_ms(550);
+		r->pause();
+		obs_source_remove_audio_capture_callback(r->speaker(), listen, nullptr);
+		std::lock_guard<std::mutex> l(soundMutex);
+		std::vector<float> stream = std::move(sound);
+		sound = heard;
+		// Silence of 60 ms comes first, then the sound from 300 ms before.
+		const size_t at = (size_t)(360 * RATE / 1000 + 1000);
+		const bool enough = sound.size() > at + 480;
+		auto level = [&](int v) { return enough ? std::abs(tone(at, TONE[v])) / LOUD[v] : -1; };
+		const bool phone = only != HOME, home = only == HOME;
+		const bool good = std::fabs(level(PHONE) - phone) < 0.05 && std::fabs(level(HOME) - home) < 0.05 &&
+				  std::fabs(level(GLOBAL_MIC) - (only < 0)) < 0.05 && level(SECRET) < 0.02 &&
+				  std::fabs(level(SHARED_MIC) - 1) < 0.05 && early <= 0 && early > -100 * MS;
+		CHECK(good, "review plays %s, at the right moment", only < 0 ? "the edit" : only == HOME ? "only home" : "only the phone");
+		if (!good)
+			printf("  home %.2f phone %.2f mic %.2f shared %.2f, starts %.0f ms early\n", level(HOME), level(PHONE),
+			       level(GLOBAL_MIC), level(SHARED_MIC), -early / 1e6);
+		sound = std::move(stream);
+	}
+	reviewTo = (int64_t)os_gettime_ns();
+	int wrong = 0;
+	for (int track : {HOME, PHONE})
+		for (int64_t t : {shown, shown + 400 * MS, shown - 700 * MS}) {
+			r->look(track, t);
+			SmallPicturePtr p;
+			for (int i = 0; i < 300 && !(p = r->seen(track, t)); i++)
+				os_sleep_ms(5);
+			for (int i = 0; i < 100 && p && std::llabs(p->ts - t) > FRAME; i++) {
+				os_sleep_ms(5);
+				p = r->seen(track, t);
+			}
+			if (!p) {
+				wrong++;
+				continue;
+			}
+			const uint8_t *px = &p->bgrx[(size_t(p->height / 2) * p->width + p->width / 2) * 4];
+			int64_t n = 0;
+			for (int b = 0; b < BITS; b++)
+				if (p->bgrx[(size_t(p->height * 32 / H) * p->width + (b * 32 + 16) * p->width / W) * 4 + 1] > 128)
+					n |= 1ll << b;
+			wrong += (px[0] > px[2]) != (track == PHONE) || std::llabs(p->ts - t) > FRAME ||
+				 std::llabs(t0 + n * FRAME - p->ts) > FRAME / 2;
+		}
+	CHECK(wrong == 0, "review shows the exact picture of either camera (%d wrong)", wrong);
 }
 
 static void checkPreviews(Engine &e, int64_t past)
@@ -353,7 +437,7 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	auto sampleAt = [&](int64_t ts) { return (int64_t)llrint((double)(ts - soundStart) * RATE / 1e9); };
 	// Voices: the beep of the scene on air, at the right moment.
 	double leak = 0, worstOnset = 0;
-	int beeps = 0, wrongBeep = 0, wrongMic = 0;
+	int beeps = 0, wrongBeep = 0, wrongMic = 0, wrongDesktop = 0, silenced = 0;
 	for (int64_t i = sampleAt(started + 100 * MS); i + 480 < std::min<int64_t>(sampleAt(started + delay - 100 * MS), (int64_t)sound.size()); i += 480)
 		for (double hz : TONE)
 			leak = std::max(leak, std::abs(tone(i, hz)));
@@ -369,6 +453,12 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 		auto level = [&](int voice) { return std::abs(tone(at + 1000, TONE[voice])) / LOUD[voice]; };
 		for (int v : {GLOBAL_MIC, SHARED_MIC})
 			wrongMic += std::fabs(level(v) - 1) > 0.05;
+		if (content < reviewFrom - SEC / 5 || content > reviewTo + 2 * SEC) {
+			wrongDesktop += std::fabs(level(DESKTOP) - 1) > 0.05;
+		} else if (content > reviewFrom + SEC / 20 && content < reviewTo) {
+			wrongDesktop += level(DESKTOP) > 0.02;
+			silenced++;
+		}
 		if (std::llabs(content - c5) < SEC / 5 || std::llabs(content - c6) < SEC / 5)
 			continue;
 		const bool b = (content >= c1 && content < c2) || (content >= c3 && content < c4) || (content >= c5 && content < c6);
@@ -383,6 +473,7 @@ static void checkRun(int64_t started, int64_t delay, int64_t c1, int64_t c2, int
 	CHECK(leak < 0.005, "no sound leaks out ahead of the delay (peak %.4f)", leak);
 	CHECK(beeps >= 5 && wrongBeep == 0, "sound follows the cuts (%d beeps, %d wrong)", beeps, wrongBeep);
 	CHECK(wrongMic == 0, "a global mic and a mic shared by two scenes are delayed too, once (%d wrong)", wrongMic);
+	CHECK(silenced > 0 && wrongDesktop == 0, "desktop audio is left out only while the review plays (%d beeps, %d wrong)", silenced, wrongDesktop);
 	CHECK(worstOnset < 5, "sound is within 5 ms of the exact delay (worst %.1f ms)", worstOnset);
 
 	int clipWrong = 0;
@@ -490,6 +581,8 @@ int main(int argc, char **argv)
 		    *secret = camScene("Not recorded", SECRET);
 	obs_source_t *global = mic("Mic/Aux", GLOBAL_MIC);
 	obs_set_output_source(3, global);
+	obs_source_t *desktop = mic("Desktop Audio", DESKTOP, "test_output_capture");
+	obs_set_output_source(1, desktop);
 	// As the OBS window does: a private transition shows the scenes.
 	obs_source_t *live = obs_source_create_private("fade_transition", "Fade", nullptr);
 	obs_transition_set(live, obs_scene_get_source(a));
@@ -549,9 +642,11 @@ int main(int argc, char **argv)
 		os_sleep_ms(1100);
 		const int64_t c6 = click(a);
 		checkPreviews(e, c3);
+		// A whole second while the phone is on air.
+		checkReview(e, t0 + ((c5 - t0) / SEC + 1) * SEC, c6 - SEC);
 		os_sleep_ms((uint32_t)(es.delay / MS) + 2500);
 		const auto names = e.soundEverywhere();
-		CHECK(names.size() == 1 && names[0] == "Mic/Aux", "the global mic is listed");
+		CHECK(names.size() == 2 && names[0] == "Desktop Audio" && names[1] == "Mic/Aux", "the global mic and desktop audio are listed");
 		for (auto &t : e.tracks())
 			printf("  %s holds %.1f MB for %.0f s\n", t.name.c_str(), t.bytes / 1e6, es.delay / 1e9);
 		obs_remove_raw_video_callback(onVideo, nullptr);
@@ -565,8 +660,9 @@ int main(int argc, char **argv)
 	e.setMusic("");
 	obs_set_output_source(0, nullptr);
 	obs_set_output_source(3, nullptr);
+	obs_set_output_source(1, nullptr);
 	obs_transition_clear(live);
-	for (auto *s : {live, global, shared})
+	for (auto *s : {live, global, shared, desktop})
 		obs_source_release(s);
 	for (auto *s : {secret, a, b}) {
 		obs_source_remove(obs_scene_get_source(s)); // as OBS does on exit

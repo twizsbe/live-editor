@@ -6,6 +6,7 @@
 #include "live-sound.hpp"
 #include "music.hpp"
 #include "previews.hpp"
+#include "review.hpp"
 #include "track.hpp"
 #include <functional>
 #include <memory>
@@ -65,6 +66,13 @@ public:
 	void setMusicVolume(float v) { musicVolume_ = v; }
 	void setEffectsVolume(float v) { effectsVolume_ = v; }
 
+	// The second playhead, for the editor's eyes and ears only. While it is
+	// audible, recordings of the device it is heard on are left out of the
+	// stream; the name of the first one is returned, empty if none.
+	std::string playReview(int64_t from);
+	void pauseReview();
+	Review *review() { return review_.get(); } // UI thread; null = not running
+
 	// Called by the Timeline source.
 	void tickProgram();
 	void renderProgram();
@@ -74,6 +82,7 @@ private:
 	Mix resolve(int64_t t) const;
 	Track *find(int id) const;
 	void mixLoop();
+	void mixScenes(int64_t t, float *const *out, size_t frames, int only);
 	void mixBlock(int64_t ts, float *const *out, size_t frames);
 	void replaceTransition(const std::string &id);
 	void setFade(const Mix &m);
@@ -93,6 +102,9 @@ private:
 	std::vector<std::unique_ptr<Track>> tracks_;
 	std::unique_ptr<LiveSound> live_;
 	std::unique_ptr<Previews> previews_;
+	std::unique_ptr<Review> review_;
+	std::atomic<Review *> heard_{nullptr}; // for the audio thread
+	Speakers speakers_; // guarded by tracksMutex_
 
 	std::mutex programMutex_;
 	obs_source_t *program_ = nullptr;

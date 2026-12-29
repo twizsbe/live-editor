@@ -23,6 +23,8 @@ public:
 	// Nothing left to play.
 	bool finished() const { return !ok_ && ready_[0].size() == readPos_; }
 	int64_t length() const { return length_; } // ns, as the file states it
+	// Start this far into the file. Before the first mixInto only.
+	void skipTo(int64_t ns);
 	// Adds the next `frames` samples to both channels of `out`, going evenly
 	// from volume `from` to volume `to`.
 	void mixInto(float *const *out, size_t frames, float from, float to);
@@ -43,6 +45,7 @@ private:
 	bool gotAudio_ = false; // since the last rewind
 	std::vector<float> ready_[2];
 	size_t readPos_ = 0;
+	int64_t skipTo_ = 0; // drop decoded sound before this
 };
 
 } // namespace tl

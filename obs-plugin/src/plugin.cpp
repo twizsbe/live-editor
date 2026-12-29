@@ -1,5 +1,6 @@
 #include "dock.hpp"
 #include "engine.hpp"
+#include "widgets.hpp"
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 
@@ -60,6 +61,7 @@ void obs_module_post_load(void)
 		return;
 	dock = new tl::Dock(static_cast<QWidget *>(obs_frontend_get_main_window()));
 	obs_frontend_add_dock_by_id("timeline-dock", obs_module_text("Timeline"), dock);
+	obs_frontend_add_dock_by_id("timeline-monitor", obs_module_text("Timeline preview"), dock->monitor());
 	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
 }
 

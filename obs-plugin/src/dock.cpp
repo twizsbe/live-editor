@@ -15,6 +15,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPushButton>
+#include <QShortcut>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -73,6 +74,23 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	auto *v = new QVBoxLayout(run);
 	v->setContentsMargins(0, 0, 0, 0);
 	auto *tools = new QHBoxLayout;
+	play_ = new QPushButton(tr("Play"));
+	play_->setObjectName("timelinePlay");
+	play_->setToolTip(tr("See and hear the timeline from the blue line. Only you hear it. Shortcut: space"));
+	play_->setMinimumWidth(80);
+	tools->addWidget(play_);
+	hear_ = new QComboBox;
+	hear_->setObjectName("timelineHear");
+	hear_->setToolTip(tr("What you see and hear when you press Play"));
+	tools->addWidget(hear_);
+	loudness_ = new QSlider(Qt::Horizontal);
+	loudness_->setObjectName("timelineLoudness");
+	loudness_->setRange(0, 100);
+	loudness_->setValue(100);
+	loudness_->setFixedWidth(80);
+	loudness_->setToolTip(tr("How loud you hear it. Viewers are not affected."));
+	tools->addWidget(loudness_);
+	tools->addSpacing(16);
 	tools->addWidget(new QLabel(tr("New cuts:")));
 	transitions_ = new QComboBox;
 	transitions_->setObjectName("timelineTransition");
@@ -91,26 +109,49 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	auto *top = new QHBoxLayout;
 	next_ = new PictureBox(QColor());
 	next_->setObjectName("timelineNext");
-	next_->setToolTip(tr("The next shot viewers will see. With the mouse on the timeline: what they see at that moment."));
-	top->addWidget(next_, 0, Qt::AlignTop);
-	top->addSpacing(8);
+	next_->setToolTip(tr("The next shot viewers will see"));
+	monitor_ = new PictureBox(QColor(), this);
+	monitor_->setObjectName("timelineMonitor");
+	monitor_->setToolTip(tr("Click to play or pause"));
 	auto *middle = new QVBoxLayout;
 	middle->addLayout(tools);
+	auto *pictures = new QHBoxLayout;
 	cameras_ = new QHBoxLayout;
-	middle->addLayout(cameras_);
+	pictures->addLayout(cameras_);
+	pictures->addStretch(1);
+	pictures->addWidget(next_, 0, Qt::AlignTop);
+	middle->addLayout(pictures);
 	middle->addStretch(1);
 	top->addLayout(middle, 1);
 	songs_ = addSoundBox(top, Lane::Music, tr("Songs"));
 	effects_ = addSoundBox(top, Lane::Effects, tr("Sound effects"));
-	v->addLayout(top);
+	v->addLayout(top, 11);
 	view_ = new TimelineView;
-	v->addWidget(view_, 1);
+	v->addWidget(view_, 9);
 	pages_->addWidget(run);
 
 	connect(start_, &QPushButton::clicked, this, &Dock::start);
 	connect(stopButton, &QPushButton::clicked, this, &Dock::askStop);
 	connect(scenes_, &QListWidget::itemChanged, this, &Dock::rememberTicks);
 	connect(scenes_->model(), &QAbstractItemModel::rowsMoved, this, &Dock::rememberTicks);
+	connect(play_, &QPushButton::clicked, this, &Dock::playOrPause);
+	connect(monitor_, &PictureBox::clicked, this, &Dock::playOrPause);
+	for (QWidget *w : {static_cast<QWidget *>(this), static_cast<QWidget *>(monitor_)})
+		connect(new QShortcut(Qt::Key_Space, w, nullptr, nullptr, Qt::WidgetWithChildrenShortcut),
+			&QShortcut::activated, this, &Dock::playOrPause);
+	connect(view_, &TimelineView::cursorMoved, this, [](int64_t t) {
+		Engine &e = Engine::get();
+		if (e.review() && e.review()->playing())
+			e.playReview(t);
+	});
+	connect(hear_, &QComboBox::currentIndexChanged, this, [this] {
+		if (Review *r = Engine::get().review())
+			r->listenTo(hear_->currentData().toInt());
+	});
+	connect(loudness_, &QSlider::valueChanged, this, [](int v) {
+		if (Review *r = Engine::get().review())
+			r->setVolume(float(v) / 100 * float(v) / 100);
+	});
 	connect(view_, &TimelineView::refused, this, &Dock::say);
 	connect(transitions_, &QComboBox::currentIndexChanged, this, [this] { applyTransition(); });
 	connect(fadeMs_, &QSpinBox::valueChanged, this, [this] { applyTransition(); });
@@ -301,7 +342,6 @@ void Dock::rebuildSceneButtons()
 		cameras_->addWidget(b, 0, Qt::AlignTop);
 		boxes_.push_back({id, QString::fromStdString(t.name), b});
 	}
-	cameras_->addStretch(1);
 	view_->setBrush(-1);
 	sizePictures();
 }
@@ -309,11 +349,12 @@ void Dock::rebuildSceneButtons()
 // The taller the panel, the larger the pictures.
 void Dock::sizePictures()
 {
-	const int top = std::clamp(height() * 45 / 100, 150, 360);
-	next_->grow(top, width() / 3);
-	const int room = width() - next_->maximumWidth() - 2 * SOUNDS - 80;
+	// What the timeline and the line of text below leave for this row.
+	const int top = std::clamp(std::min((height() - 40) * 55 / 100, height() - 40 - view_->minimumSizeHint().height()), 120, 480);
+	const int room = width() - 2 * SOUNDS - 60;
 	for (auto &c : boxes_)
-		c.box->grow(top - 40, std::max(90, room / int(boxes_.size()) - 6));
+		c.box->grow(top - 40, std::max(90, room / int(boxes_.size() + 1) - 6));
+	next_->grow(top - 40, std::max(90, room / int(boxes_.size() + 1) - 6));
 }
 
 void Dock::resizeEvent(QResizeEvent *ev)
@@ -341,7 +382,17 @@ void Dock::start()
 	}
 	rebuildSceneButtons();
 	view_->newPage();
+	{
+		QSignalBlocker block(hear_);
+		hear_->clear();
+		hear_->addItem(tr("The edit"), -1);
+		for (auto &c : boxes_)
+			hear_->addItem(tr("Only %1").arg(c.name), c.id);
+	}
+	Engine::get().review()->setVolume(float(loudness_->value()) / 100 * float(loudness_->value()) / 100);
 	showRunning(true);
+	if (!monitorPlaced_)
+		placeMonitor();
 	save();
 }
 
@@ -386,13 +437,83 @@ void Dock::pickMusic(const QString &path)
 	save();
 }
 
-// The cameras as they are now or, with the mouse on the timeline, as they
-// were at that moment. The large box shows the next shot, or what the edit
-// has at the mouse.
+void Dock::playOrPause()
+{
+	Engine &e = Engine::get();
+	Review *r = e.review();
+	if (!r)
+		return;
+	if (r->playing()) {
+		e.pauseReview();
+		return;
+	}
+	if (view_->cursor() == NONE)
+		view_->setCursor(e.playhead() + SEC);
+	if (view_->cursor() == NONE) {
+		say(tr("There is nothing recorded to play yet."));
+		return;
+	}
+	const std::string desktop = e.playReview(view_->cursor());
+	if (!desktop.empty())
+		say(tr("While you listen, viewers don't get \"%1\", or they would hear this too.")
+			    .arg(QString::fromStdString(desktop)));
+}
+
+// The big picture: what plays, what the mouse is on, or the blue line. Else
+// the next shot.
+void Dock::showMonitor()
+{
+	Engine &e = Engine::get();
+	Review *r = e.review();
+	if (!monitor_ || !r)
+		return;
+	const int64_t playhead = e.playhead();
+	if (r->playing())
+		view_->setCursor(r->position());
+	play_->setText(r->playing() ? tr("Pause") : tr("Play"));
+	int track = -1;
+	int64_t t = r->playing() ? NONE : view_->lookingAt(track);
+	if (t == NONE) {
+		t = view_->cursor();
+		track = hear_->currentData().toInt();
+	}
+	if (t == NONE) {
+		const auto blocks = e.edl().blocks(std::max(playhead, e.startedAt()), e.liveEdge());
+		if (blocks.size() < 2) {
+			for (auto &c : boxes_)
+				if (c.id == blocks[0].track)
+					monitor_->setPicture(e.livePicture(c.id), tr("%1, happening now").arg(c.name), false);
+			return;
+		}
+		t = blocks[1].start;
+	}
+	if (track < 0)
+		track = e.edl().at(t).to;
+	QString name;
+	for (auto &c : boxes_)
+		if (c.id == track)
+			name = c.name;
+	SmallPicturePtr p;
+	if (t > playhead) { // older pictures are only kept small
+		r->look(track, t);
+		p = r->seen(track, t);
+	}
+	if (!p)
+		p = e.pictureAt(track, t);
+	const int64_t ahead = t - playhead;
+	monitor_->setPicture(p, ahead >= 0 ? tr("%1, goes out in %2").arg(name, clockText(ahead))
+					   : tr("%1, went out %2 ago").arg(name, clockText(-ahead)),
+			     false);
+}
+
+// The cameras as they are now or, when looking at another moment, as they
+// were then. The last box shows the next shot.
 void Dock::showPictures()
 {
 	Engine &e = Engine::get();
-	const int64_t playhead = e.playhead(), at = view_->hovered();
+	const int64_t playhead = e.playhead(), at = e.review() && e.review()->playing() ? view_->cursor()
+							  : view_->hovered() != NONE ? view_->hovered()
+							  : view_->cursor();
 	const int onAir = e.untilOnAir() > 0 ? -1 : e.onAir();
 	auto name = [&](int id) {
 		for (auto &c : boxes_)
@@ -402,13 +523,6 @@ void Dock::showPictures()
 	};
 	for (auto &c : boxes_)
 		c.box->setPicture(at == NONE ? e.livePicture(c.id) : e.pictureAt(c.id, at), c.name, c.id == onAir);
-	if (at != NONE) {
-		const int track = e.edl().at(at).to;
-		const QString when = at >= playhead ? tr("In %1").arg(clockText(at - playhead))
-						    : tr("%1 ago").arg(clockText(playhead - at));
-		next_->setPicture(e.pictureAt(track, at), QString("%1: %2").arg(when, name(track)), false);
-		return;
-	}
 	const auto blocks = e.edl().blocks(std::max(playhead, e.startedAt()), e.liveEdge());
 	for (size_t i = 1; i < blocks.size(); i++) {
 		if (blocks[i].track == blocks[i - 1].track)
@@ -425,6 +539,7 @@ void Dock::tick()
 {
 	Engine &e = Engine::get();
 	view_->update();
+	showMonitor();
 	showPictures();
 	const int64_t now = (int64_t)os_gettime_ns();
 	if (now < messageUntil_)
@@ -464,6 +579,24 @@ void Dock::placeAtBottom()
 	save();
 }
 
+// The big picture starts out beside OBS's own, about as large.
+void Dock::placeMonitor()
+{
+	auto *window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	auto *panel = monitor_ ? qobject_cast<QDockWidget *>(monitor_->parentWidget()) : nullptr;
+	if (!window || !panel)
+		return;
+	panel->setFloating(false);
+	window->setCorner(Qt::BottomRightCorner, Qt::BottomDockWidgetArea); // keeps the timeline wide
+	window->addDockWidget(Qt::RightDockWidgetArea, panel);
+	panel->show();
+	window->resizeDocks({panel}, {window->width() * 42 / 100}, Qt::Horizontal);
+	if (auto *timeline = qobject_cast<QDockWidget *>(parentWidget()); timeline && !timeline->isFloating())
+		window->resizeDocks({timeline}, {window->height() * 42 / 100}, Qt::Vertical);
+	monitorPlaced_ = true;
+	save();
+}
+
 static const char *keyOf(const SoundBox *box)
 {
 	return box->lane == Lane::Music ? "songs" : "sound_effects";
@@ -489,12 +622,17 @@ void Dock::load()
 		if (obs_data_has_user_value(d, "fade_ms"))
 			fadeMs_->setValue((int)obs_data_get_int(d, "fade_ms"));
 		placed_ = obs_data_get_bool(d, "placed");
+		monitorPlaced_ = obs_data_get_bool(d, "monitor_placed");
+		if (obs_data_has_user_value(d, "review_volume"))
+			loudness_->setValue((int)obs_data_get_int(d, "review_volume"));
 		const QString song = QString::fromUtf8(obs_data_get_string(d, "music"));
 		savedScenes_ = QString::fromUtf8(obs_data_get_string(d, "scenes")).split('\n', Qt::SkipEmptyParts);
 		if (QFileInfo::exists(song))
 			pickMusic(song);
 		obs_data_release(d);
 	}
+	if (auto *w = static_cast<QMainWindow *>(obs_frontend_get_main_window()); w && monitorPlaced_)
+		w->setCorner(Qt::BottomRightCorner, Qt::BottomDockWidgetArea);
 	scenes_->clear();
 	refreshScenes();
 	if (placed_)
@@ -508,6 +646,8 @@ void Dock::save()
 {
 	obs_data_t *d = obs_data_create();
 	obs_data_set_bool(d, "placed", placed_);
+	obs_data_set_bool(d, "monitor_placed", monitorPlaced_);
+	obs_data_set_int(d, "review_volume", loudness_->value());
 	obs_data_set_int(d, "delay", delay_->value());
 	obs_data_set_int(d, "volume", view_->musicVolume->value());
 	obs_data_set_int(d, "effects_volume", view_->effectsVolume->value());

@@ -13,6 +13,7 @@ namespace tl {
 
 constexpr int64_t MS = 1000000;
 constexpr int64_t SEC = 1000 * MS;
+constexpr int64_t NONE = INT64_MIN; // no moment
 
 struct Cut {
 	int track = 0;                // track on air from this moment on

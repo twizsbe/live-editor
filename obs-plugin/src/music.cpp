@@ -45,6 +45,16 @@ Music::~Music()
 	avformat_close_input(&format_);
 }
 
+void Music::skipTo(int64_t ns)
+{
+	if (!ok_ || ns <= 0)
+		return;
+	const AVStream *s = format_->streams[stream_];
+	const int64_t first = s->start_time != AV_NOPTS_VALUE ? s->start_time : 0;
+	skipTo_ = ns;
+	av_seek_frame(format_, stream_, first + av_rescale_q(ns, {1, 1000000000}, s->time_base), AVSEEK_FLAG_BACKWARD);
+}
+
 bool Music::decodeMore()
 {
 	for (;;) {
@@ -55,8 +65,21 @@ bool Music::decodeMore()
 			for (auto &r : ready_)
 				r.resize(have + cap);
 			uint8_t *out[2] = {(uint8_t *)(ready_[0].data() + have), (uint8_t *)(ready_[1].data() + have)};
-			const int n = swr_convert(swr_, out, cap, (const uint8_t **)frame_->extended_data,
+			int n = swr_convert(swr_, out, cap, (const uint8_t **)frame_->extended_data,
 						  frame_->nb_samples);
+			if (skipTo_ > 0 && n > 0) {
+				const AVStream *s = format_->streams[stream_];
+				const int64_t first = s->start_time != AV_NOPTS_VALUE ? s->start_time : 0;
+				const int64_t pts = frame_->best_effort_timestamp;
+				const int64_t at = pts == AV_NOPTS_VALUE ? skipTo_
+									 : av_rescale_q(pts - first, s->time_base, {1, 1000000000});
+				const int early = (int)std::clamp<int64_t>(av_rescale(skipTo_ - at, rate_, 1000000000), 0, n);
+				for (auto &r : ready_)
+					r.erase(r.begin() + (long)have, r.begin() + (long)have + early);
+				n -= early;
+				if (n > 0)
+					skipTo_ = 0;
+			}
 			for (auto &r : ready_)
 				r.resize(have + std::max(n, 0));
 			av_frame_unref(frame_);

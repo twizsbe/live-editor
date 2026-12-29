@@ -1,8 +1,9 @@
 // The drawn timeline: the cameras' blocks with a music and a sound effects
 // track below. The clips stay where they are and the red line moves over them;
-// when it runs out of room the page turns.
+// when it runs out of room the page turns. The blue line is the editor's own.
 #pragma once
 #include "clips.hpp"
+#include "edl.hpp"
 #include <QColor>
 #include <QWidget>
 #include <string>
@@ -11,8 +12,6 @@ class QMimeData;
 class QSlider;
 
 namespace tl {
-
-constexpr int64_t NONE = INT64_MIN;
 
 QString clockText(int64_t ns);
 // The sound files in a drag, including those in dragged folders.
@@ -23,10 +22,16 @@ class TimelineView : public QWidget {
 public:
 	explicit TimelineView(QWidget *parent = nullptr);
 	QSize sizeHint() const override { return {900, 200}; }
-	QSize minimumSizeHint() const override { return {480, 170}; }
+	QSize minimumSizeHint() const override { return {480, 160}; }
 	int brush() const { return brush_; }
 	void setBrush(int track);
 	int64_t hovered() const; // the moment under the mouse, or NONE
+	// The editor's own playhead: a moment still to go out, or NONE.
+	int64_t cursor() const { return cursor_; }
+	void setCursor(int64_t t);
+	// What the mouse asks to see: a moment, and the camera being painted
+	// there (-1 = whatever the edit has).
+	int64_t lookingAt(int &track) const;
 	void newPage();
 	std::string transition; // for new cuts
 	int64_t duration = 0;
@@ -37,6 +42,7 @@ public:
 signals:
 	void brushChanged(int track);
 	void refused(const QString &why);
+	void cursorMoved(int64_t t); // by the mouse
 
 protected:
 	void paintEvent(QPaintEvent *) override;
@@ -56,8 +62,9 @@ private:
 		ClipInfo clip;
 		QRectF rect;
 	};
+	void pointCursor(double x);
 	void turnPage();
-	bool busy() const { return dragging_ != NONE || paintFrom_ != NONE || clip_ >= 0; }
+	bool busy() const { return scrubbing_ || dragging_ != NONE || paintFrom_ != NONE || clip_ >= 0; }
 	double xOf(int64_t t) const;
 	int64_t timeAt(double x) const;
 	int64_t cutNear(double x) const; // NONE = none
@@ -70,6 +77,9 @@ private:
 
 	int64_t pageStart_ = NONE, pageLength_ = 1;
 	int brush_ = -1;           // scene being painted, -1 = none
+	int64_t cursor_ = NONE;
+	bool scrubbing_ = false;   // dragging the blue line
+	double pressX_ = -1;       // until the mouse moves enough to be a drag
 	int64_t dragging_ = NONE;  // cut being moved
 	int64_t paintFrom_ = NONE; // start of the range being painted
 	int clip_ = -1;            // sound being moved or trimmed, -1 = none

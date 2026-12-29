@@ -41,8 +41,10 @@ void PictureBox::paintEvent(QPaintEvent *)
 	const QRect area = rect().adjusted(2, 2, -2, -CAPTION);
 	p.fillRect(area, Qt::black);
 	if (picture_) {
-		const QImage image(reinterpret_cast<const uchar *>(picture_->rgb565.data()), picture_->width,
-				   picture_->height, picture_->width * 2, QImage::Format_RGB16);
+		const bool full = !picture_->bgrx.empty();
+		const QImage image(full ? picture_->bgrx.data() : reinterpret_cast<const uchar *>(picture_->rgb565.data()),
+				   picture_->width, picture_->height, picture_->width * (full ? 4 : 2),
+				   full ? QImage::Format_RGB32 : QImage::Format_RGB16);
 		QRect r(QPoint(), image.size().scaled(area.size(), Qt::KeepAspectRatio));
 		r.moveCenter(area.center());
 		p.drawImage(r, image);

@@ -6,7 +6,7 @@
 
 namespace tl {
 
-constexpr int WIDTH = 320;
+constexpr int WIDTH = 640; // live; half of it for looking back
 constexpr int64_t LIVE_EVERY = 66 * MS;  // 15 a second for the live picture
 constexpr int64_t KEEP_EVERY = 250 * MS; // 4 a second for looking back
 
@@ -16,13 +16,26 @@ Previews::Previews(std::vector<obs_source_t *> scenes, int64_t delay) : delay_(d
 	if (!obs_get_video_info(&ovi))
 		return;
 	width_ = WIDTH;
-	height_ = std::max(2, (int)((int64_t)WIDTH * ovi.base_height / ovi.base_width) & ~1);
+	height_ = std::max(2, (int)((int64_t)WIDTH * ovi.base_height / ovi.base_width) & ~3);
 	for (auto *s : scenes) {
 		Shot shot;
 		shot.scene = s;
 		shots_.push_back(shot);
 	}
 	obs_add_main_rendered_callback(onRendered, this);
+}
+
+static SmallPicturePtr halved(const SmallPicture &p)
+{
+	auto half = std::make_shared<SmallPicture>();
+	half->ts = p.ts;
+	half->width = p.width / 2;
+	half->height = p.height / 2;
+	half->rgb565.reserve(size_t(half->width) * half->height);
+	for (int y = 0; y < half->height; y++)
+		for (int x = 0; x < half->width; x++)
+			half->rgb565.push_back(p.rgb565[size_t(y) * 2 * p.width + x * 2]);
+	return half;
 }
 
 Previews::~Previews()
@@ -104,7 +117,7 @@ void Previews::readBack(Shot &s)
 	std::lock_guard<std::mutex> l(mutex_);
 	s.live = pic;
 	if (s.recent.empty() || pic->ts - s.recent.back()->ts >= KEEP_EVERY)
-		s.recent.push_back(pic);
+		s.recent.push_back(halved(*pic));
 	while (s.recent.front()->ts < pic->ts - delay_) {
 		if (s.old.empty() || s.recent.front()->ts - s.old.back()->ts >= SEC)
 			s.old.push_back(s.recent.front());
@@ -142,7 +155,7 @@ size_t Previews::bytes() const
 	std::lock_guard<std::mutex> l(mutex_);
 	size_t n = 0;
 	for (auto &s : shots_)
-		n += (s.recent.size() + s.old.size()) * size_t(width_) * height_ * sizeof(uint16_t);
+		n += (s.recent.size() + s.old.size()) * size_t(width_) * height_ / 4 * sizeof(uint16_t);
 	return n;
 }
 

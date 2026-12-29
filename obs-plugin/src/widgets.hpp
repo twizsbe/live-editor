@@ -14,7 +14,7 @@ public:
 	explicit PictureBox(QColor colour, QWidget *parent = nullptr);
 	void grow(int height, int widest); // may still shrink with the window
 	void setPicture(SmallPicturePtr picture, const QString &caption, bool onAir);
-	QSize sizeHint() const override { return maximumSize(); }
+	QSize sizeHint() const override { return maximumSize().boundedTo({640, 380}); }
 	QSize minimumSizeHint() const override { return {90, 70}; }
 
 protected:

@@ -1,6 +1,7 @@
 // The timeline panel along the bottom of the OBS window.
 #pragma once
 #include "clips.hpp"
+#include <QPointer>
 #include <QTimer>
 #include <QWidget>
 #include <vector>
@@ -10,6 +11,7 @@ class QHBoxLayout;
 class QLabel;
 class QListWidget;
 class QPushButton;
+class QSlider;
 class QSpinBox;
 class QStackedWidget;
 
@@ -23,6 +25,7 @@ class Dock : public QWidget {
 	Q_OBJECT
 public:
 	explicit Dock(QWidget *parent = nullptr);
+	PictureBox *monitor() const { return monitor_; } // a panel of its own
 	void refreshScenes();
 	void refreshTransitions();
 	void load();
@@ -34,6 +37,7 @@ protected:
 	void resizeEvent(QResizeEvent *) override;
 
 public slots:
+	void playOrPause();
 	void start();
 	void stop();
 	void askStop();
@@ -44,6 +48,8 @@ private:
 	void rebuildSceneButtons();
 	void applyTransition();
 	void placeAtBottom();
+	void placeMonitor();
+	void showMonitor();
 	void rememberTicks();
 	void pickMusic(const QString &path);
 	void showPictures();
@@ -65,6 +71,10 @@ private:
 	};
 	std::vector<Camera> boxes_;
 	PictureBox *next_;
+	QPointer<PictureBox> monitor_;
+	QPushButton *play_;
+	QComboBox *hear_;
+	QSlider *loudness_;
 	SoundBox *songs_, *effects_;
 	QComboBox *transitions_;
 	QSpinBox *fadeMs_;
@@ -74,7 +84,7 @@ private:
 	QString musicPath_;
 	QStringList savedScenes_;
 	int64_t messageUntil_ = 0;
-	bool placed_ = false;
+	bool placed_ = false, monitorPlaced_ = false;
 };
 
 } // namespace tl

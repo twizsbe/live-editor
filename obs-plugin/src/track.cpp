@@ -15,6 +15,9 @@ namespace tl {
 // Decode this far ahead of playback, so a slow frame never shows.
 constexpr int64_t DECODE_AHEAD = 200 * MS;
 constexpr size_t MAX_PICTURES = 16;
+// Decoded packets are kept this long, so there is always a keyframe before the
+// playhead for review to start from.
+constexpr int64_t KEEP_DECODED = 2500 * MS;
 
 // ---------------------------------------------------------------------------
 // "Tap": a private source wrapped around the scene. OBS renders it into its
@@ -321,14 +324,14 @@ size_t Track::bufferedBytes() const
 void Track::onPacket(const encoder_packet *p)
 {
 	Packet pkt;
-	pkt.data.assign(p->data, p->data + p->size);
+	pkt.data = std::make_shared<std::vector<uint8_t>>(p->data, p->data + p->size);
 	pkt.key = p->keyframe;
 	pkt.ts = p->sys_dts_usec * 1000 + (p->pts - p->dts) * SEC * p->timebase_num / p->timebase_den;
 	{
 		std::lock_guard<std::mutex> l(mutex_);
 		if (packets_.empty() && firstTs_ == INT64_MAX && !pkt.key)
 			return; // can't be decoded without a keyframe first
-		packetBytes_ += pkt.data.size();
+		packetBytes_ += pkt.data->size();
 		packets_.push_back(std::move(pkt));
 		if (firstTs_ == INT64_MAX)
 			firstTs_ = packets_.back().ts;
@@ -338,24 +341,48 @@ void Track::onPacket(const encoder_packet *p)
 // ---------------------------------------------------------------------------
 // Decoding: stays DECODE_AHEAD in front of the playback position.
 
-bool Track::openDecoder()
+AVCodecContext *Track::newDecoder() const
 {
 	const AVCodec *c = avcodec_find_decoder(AV_CODEC_ID_H264);
 	if (!c)
-		return false;
-	codec_ = avcodec_alloc_context3(c);
+		return nullptr;
+	AVCodecContext *codec = avcodec_alloc_context3(c);
 	uint8_t *extra = nullptr;
 	size_t size = 0;
 	if (obs_encoder_get_extra_data(encoder_, &extra, &size) && size) {
-		codec_->extradata = (uint8_t *)av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
-		memcpy(codec_->extradata, extra, size);
-		codec_->extradata_size = (int)size;
+		codec->extradata = (uint8_t *)av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+		memcpy(codec->extradata, extra, size);
+		codec->extradata_size = (int)size;
 	}
-	codec_->thread_count = 2;
-	codec_->thread_type = FF_THREAD_SLICE;
-	codec_->flags |= AV_CODEC_FLAG_LOW_DELAY;
-	frame_ = av_frame_alloc();
-	return avcodec_open2(codec_, c, nullptr) == 0;
+	codec->thread_count = 2;
+	codec->thread_type = FF_THREAD_SLICE;
+	codec->flags |= AV_CODEC_FLAG_LOW_DELAY;
+	if (avcodec_open2(codec, c, nullptr) != 0)
+		avcodec_free_context(&codec);
+	return codec;
+}
+
+std::vector<Packet> Track::packets(int64_t after, int64_t t) const
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	auto first = packets_.begin();
+	for (auto it = packets_.begin(); it != packets_.end() && it->ts <= t; ++it)
+		if (after == NONE ? it->key : it->ts <= after)
+			first = after == NONE ? it : std::next(it);
+	std::vector<Packet> out;
+	for (; first != packets_.end() && first->ts <= t; ++first)
+		out.push_back(*first);
+	if (after == NONE && !out.empty() && !out.front().key)
+		out.clear();
+	return out;
+}
+
+void Track::trimPackets(int64_t play)
+{
+	for (; next_ > 0 && packets_.front().ts < play - KEEP_DECODED; next_--) {
+		packetBytes_ -= packets_.front().data->size();
+		packets_.pop_front();
+	}
 }
 
 void Track::closeDecoder()
@@ -366,6 +393,7 @@ void Track::closeDecoder()
 	sws_ = nullptr;
 	std::lock_guard<std::mutex> l(mutex_);
 	packets_.clear();
+	next_ = 0;
 	pictures_.clear();
 	due_ = {};
 	dueIsNew_ = false;
@@ -415,35 +443,30 @@ void Track::receiveFrames()
 void Track::decodeLoop()
 {
 	AVPacket *av = av_packet_alloc();
+	frame_ = av_frame_alloc();
 	bool failed = false;
 	std::unique_lock<std::mutex> l(mutex_);
 	while (!quit_) {
 		const int64_t play = (int64_t)os_gettime_ns() - settings_.delay;
-		if (failed || packets_.empty() || packets_.front().ts > play + DECODE_AHEAD ||
+		trimPackets(play);
+		if (failed || next_ >= packets_.size() || packets_[next_].ts > play + DECODE_AHEAD ||
 		    pictures_.size() >= MAX_PICTURES) {
 			wake_.wait_for(l, std::chrono::milliseconds(5));
 			continue;
 		}
 		// Hopelessly behind (the PC slept, say): jump to a later keyframe.
-		if (packets_.front().ts < play - SEC) {
-			size_t jump = 0;
-			for (size_t i = 0; i < packets_.size() && packets_[i].ts <= play; i++)
+		if (packets_[next_].ts < play - SEC) {
+			for (size_t i = next_; i < packets_.size() && packets_[i].ts <= play; i++)
 				if (packets_[i].key)
-					jump = i;
-			for (; jump > 0; jump--) {
-				packetBytes_ -= packets_.front().data.size();
-				packets_.pop_front();
-			}
+					next_ = i;
 		}
-		Packet p = std::move(packets_.front());
-		packets_.pop_front();
-		packetBytes_ -= p.data.size();
+		const Packet p = packets_[next_++];
 		l.unlock();
-		if (!codec_ && !openDecoder()) {
+		if (!codec_ && !(codec_ = newDecoder())) {
 			blog(LOG_ERROR, "[timeline] no H.264 decoder for '%s'", name_.c_str());
 			failed = true;
-		} else if (av_new_packet(av, (int)p.data.size()) == 0) {
-			memcpy(av->data, p.data.data(), p.data.size());
+		} else if (av_new_packet(av, (int)p.data->size()) == 0) {
+			memcpy(av->data, p.data->data(), p.data->size());
 			av->pts = av->dts = p.ts;
 			if (p.key)
 				av->flags |= AV_PKT_FLAG_KEY;

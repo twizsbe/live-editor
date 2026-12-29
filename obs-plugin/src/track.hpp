@@ -25,6 +25,13 @@ struct TrackSettings {
 	std::function<void(int id)> onAudioTick;
 };
 
+// One compressed picture.
+struct Packet {
+	std::shared_ptr<const std::vector<uint8_t>> data;
+	int64_t ts;
+	bool key;
+};
+
 class Track {
 public:
 	Track(int id, obs_source_t *scene, TrackSettings settings);
@@ -45,6 +52,10 @@ public:
 	// True if this track was recording at capture time t.
 	bool covers(int64_t t) const;
 	size_t bufferedBytes() const;
+	// The packets after `after` up to t; from the keyframe before t if `after`
+	// is NONE. For looking at any moment that is still to go out.
+	std::vector<Packet> packets(int64_t after, int64_t t) const;
+	AVCodecContext *newDecoder() const; // the caller frees it; null = failed
 
 	// Callbacks from OBS.
 	void onPacket(const encoder_packet *packet);
@@ -52,17 +63,12 @@ public:
 	void renderDelayed();
 
 private:
-	struct Packet {
-		std::vector<uint8_t> data;
-		int64_t ts;
-		bool key;
-	};
 	struct Picture {
 		std::vector<uint8_t> bgrx;
 		int64_t ts = 0;
 		uint32_t width = 0, height = 0;
 	};
-	bool openDecoder();
+	void trimPackets(int64_t play);
 	void closeDecoder();
 	void decodeLoop();
 	void receiveFrames();
@@ -83,7 +89,8 @@ private:
 
 	mutable std::mutex mutex_; // guards everything down to packetBytes_
 	std::condition_variable wake_;
-	std::deque<Packet> packets_;
+	std::deque<Packet> packets_; // the first `next_` are decoded already
+	size_t next_ = 0;
 	std::deque<Picture> pictures_;
 	Picture due_; // what playback shows right now
 	bool dueIsNew_ = false;

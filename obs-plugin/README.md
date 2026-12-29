@@ -17,9 +17,14 @@ Needs OBS 33. On OBS 30 the off-air scenes are recorded without sound.
   black until the delay has filled up, so start it before going live.
 - The clips stay still. The red line, what viewers see now, moves over them; the
   dashed line is this moment. When they run out of room the page turns.
-- The small pictures show each camera live. With the mouse on the timeline they
-  show what each camera had at that moment. The large one shows the next shot,
-  or what viewers get at the mouse.
+- The blue line is your own playhead. Click the timeline to place it and press
+  Play or space to see and hear that part. Listen to the edit, or to one camera
+  to catch a cue. Viewers never hear it.
+- It plays on OBS's monitoring device (Settings > Audio). If OBS's desktop audio
+  records that same device, desktop audio is left out of the stream while you
+  listen. Pick another monitoring device to avoid that.
+- The Timeline preview panel shows the blue line's picture, or the moment under
+  the mouse. The camera pictures show the same moment, and live otherwise.
 - Click a scene in OBS as usual. Viewers stay on the timeline, and the click
   becomes a cut on it.
 - To change what already happened: click a camera's picture and drag across the
@@ -47,6 +52,8 @@ Needs OBS 33. On OBS 30 the off-air scenes are recorded without sound.
 - `src/live-sound.*`: records all sound and blanks it in what OBS sends live.
 - `src/music.*`, `src/clips.*`: the looping song and the two audio tracks.
   They never hear about cuts.
+- `src/review.*`: the blue line. Plays any moment that is still to go out, on
+  the editor's own speakers.
 - `src/previews.*`: small pictures of every scene, live and looking back.
 - `src/engine.*`: the mixer, the transitions, and the "Timeline" source, which
   sits on OBS's top output channel and covers the live scene.

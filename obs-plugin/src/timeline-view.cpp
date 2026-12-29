@@ -56,6 +56,7 @@ TimelineView::TimelineView(QWidget *parent) : QWidget(parent)
 {
 	setMouseTracking(true);
 	setAcceptDrops(true);
+	setFocusPolicy(Qt::ClickFocus); // so the space bar plays
 	setObjectName("timelineView");
 	auto slider = [this](const char *name, const QString &tip) {
 		auto *s = new QSlider(Qt::Horizontal, this);
@@ -107,7 +108,28 @@ void TimelineView::resizeEvent(QResizeEvent *)
 
 void TimelineView::newPage()
 {
-	pageStart_ = NONE;
+	pageStart_ = cursor_ = NONE;
+}
+
+void TimelineView::setCursor(int64_t t)
+{
+	const Engine &e = Engine::get();
+	const int64_t first = std::max(e.playhead() + 300 * MS, e.startedAt()), last = e.liveEdge() - 300 * MS;
+	cursor_ = t == NONE || first > last ? NONE : std::clamp(t, first, last);
+	update();
+}
+
+void TimelineView::pointCursor(double x)
+{
+	setCursor(timeAt(x));
+	if (cursor_ != NONE)
+		emit cursorMoved(cursor_);
+}
+
+int64_t TimelineView::lookingAt(int &track) const
+{
+	track = paintFrom_ != NONE ? brush_ : -1;
+	return hovered();
 }
 
 // The page holds twice the delay, so the red line and "happening now" both
@@ -348,6 +370,21 @@ void TimelineView::paintEvent(QPaintEvent *)
 	};
 	line(liveX, QPen(ink, 1.5, Qt::DashLine), tr("Happening now"));
 	line(playX, QPen(QColor("#e5484d"), 2), tr("Going out now"));
+	if (cursor_ != NONE && cursor_ < e.playhead())
+		cursor_ = NONE; // it has gone out
+	const double cx = cursor_ == NONE ? -1 : xOf(cursor_);
+	if (cx >= v.left() && cx <= v.right()) {
+		const QColor blue("#3d9bff");
+		p.setPen(QPen(blue, 2));
+		p.drawLine(QPointF(cx, 32), QPointF(cx, bottom));
+		const QString at = clockText(cursor_ - e.startedAt());
+		QRectF tag(0, 17, p.fontMetrics().horizontalAdvance(at) + 12, 17);
+		tag.moveCenter(QPointF(cx, tag.center().y()));
+		p.setBrush(blue);
+		p.drawRoundedRect(tag, 4, 4);
+		p.setPen(Qt::black);
+		p.drawText(tag, Qt::AlignCenter, at);
+	}
 	if (mouse_.x() >= v.left() && mouse_.x() <= v.right()) {
 		p.setPen(QPen(ink, 1, Qt::DotLine));
 		p.drawLine(QPointF(mouse_.x(), v.top()), QPointF(mouse_.x(), bottom));
@@ -363,6 +400,12 @@ void TimelineView::mousePressEvent(QMouseEvent *ev)
 	if (ev->button() != Qt::LeftButton || !e.running() || x < video().left())
 		return;
 	mouse_ = ev->position();
+	pressX_ = x;
+	if (mouse_.y() < video().top()) {
+		scrubbing_ = true;
+		pointCursor(x);
+		return;
+	}
 	if (ev->position().y() > video().bottom() + 2) {
 		const auto clips = drawnClips();
 		const Drawn *d = hit(clips, ev->position());
@@ -370,11 +413,6 @@ void TimelineView::mousePressEvent(QMouseEvent *ev)
 			return;
 		// The right edge trims; on a very short sound the whole of it moves.
 		trimming_ = d->rect.width() > 3 * GRAB && d->rect.right() - x < GRAB;
-		if (d->clip.started && !trimming_) {
-			emit refused(tr("That sound is already playing. Right-click it to stop it, "
-					"or drag its right edge to end it sooner."));
-			return;
-		}
 		clip_ = d->clip.id;
 		clipGrab_ = timeAt(x) - d->clip.start;
 		return;
@@ -384,8 +422,6 @@ void TimelineView::mousePressEvent(QMouseEvent *ev)
 		dragging_ = cut;
 	else if (brush_ >= 0)
 		paintFrom_ = std::min(timeAt(x), e.liveEdge());
-	else
-		emit refused(tr("Pick a camera above first, then drag across the part it should cover."));
 }
 
 void TimelineView::mouseMoveEvent(QMouseEvent *ev)
@@ -394,6 +430,27 @@ void TimelineView::mouseMoveEvent(QMouseEvent *ev)
 	Engine &e = Engine::get();
 	if (!e.running())
 		return;
+	if (scrubbing_) {
+		pointCursor(mouse_.x());
+		return;
+	}
+	if (pressX_ >= 0 && std::abs(mouse_.x() - pressX_) < 4 && (ev->buttons() & Qt::LeftButton)) {
+		update();
+		return; // still a click
+	}
+	if (pressX_ >= 0) {
+		pressX_ = -1;
+		bool started = false;
+		for (auto &c : e.clips().list())
+			started = started || (c.id == clip_ && c.started);
+		if (started && !trimming_) {
+			clip_ = -1;
+			emit refused(tr("That sound is already playing. Right-click it to stop it, "
+					"or drag its right edge to end it sooner."));
+		} else if (dragging_ == NONE && paintFrom_ == NONE && clip_ < 0 && mouse_.y() <= video().bottom() + 2) {
+			emit refused(tr("Pick a camera above first, then drag across the part it should cover."));
+		}
+	}
 	const int64_t at = timeAt(mouse_.x()), soonest = e.lockedUntil() + 50 * MS;
 	if (dragging_ != NONE) {
 		const int64_t to = std::min(at, e.liveEdge());
@@ -426,11 +483,16 @@ void TimelineView::mouseReleaseEvent(QMouseEvent *ev)
 	if (ev->button() != Qt::LeftButton)
 		return;
 	const int64_t from = paintFrom_;
+	const bool click = pressX_ >= 0 && !scrubbing_;
+	pressX_ = -1;
+	scrubbing_ = false;
 	dragging_ = paintFrom_ = NONE;
 	clip_ = -1;
 	trimming_ = false;
 	Engine &e = Engine::get();
-	if (from == NONE || !e.running())
+	if (click && e.running())
+		pointCursor(ev->position().x());
+	if (click || from == NONE || !e.running())
 		return;
 	int64_t a = from, b = std::min(timeAt(ev->position().x()), e.liveEdge());
 	if (a > b)

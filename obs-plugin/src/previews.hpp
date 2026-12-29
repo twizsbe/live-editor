@@ -14,6 +14,7 @@ struct SmallPicture {
 	int64_t ts = 0;
 	int width = 0, height = 0;
 	std::vector<uint16_t> rgb565;
+	std::vector<uint8_t> bgrx; // instead of rgb565, for the full-size picture
 };
 using SmallPicturePtr = std::shared_ptr<const SmallPicture>;
 

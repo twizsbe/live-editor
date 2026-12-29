@@ -1,0 +1,324 @@
+#include "review.hpp"
+#include "edl.hpp"
+#include <cstring>
+#include <util/platform.h>
+#include <util/threading.h>
+#ifdef _WIN32
+#include <mmdeviceapi.h>
+#endif
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+}
+
+namespace tl {
+
+constexpr int64_t LEAD = 60 * MS; // sound is handed over this far ahead
+constexpr size_t FRAMES = 480;
+constexpr int WIDTH = 960;
+
+// ---------------------------------------------------------------------------
+
+#ifdef _WIN32
+static std::string defaultOutput()
+{
+	std::string id;
+	const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	IMMDeviceEnumerator *all = nullptr;
+	IMMDevice *device = nullptr;
+	LPWSTR wide = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&all))) &&
+	    SUCCEEDED(all->GetDefaultAudioEndpoint(eRender, eConsole, &device)) && SUCCEEDED(device->GetId(&wide))) {
+		char utf8[512] = "";
+		os_wcs_to_utf8(wide, 0, utf8, sizeof utf8);
+		id = utf8;
+	}
+	CoTaskMemFree(wide);
+	if (device)
+		device->Release();
+	if (all)
+		all->Release();
+	if (SUCCEEDED(com))
+		CoUninitialize();
+	return id;
+}
+#else
+static std::string defaultOutput()
+{
+	return "default";
+}
+#endif
+
+Speakers Speakers::find()
+{
+	Speakers s;
+	const char *name = nullptr, *id = nullptr;
+	obs_get_audio_monitoring_device(&name, &id);
+	s.systemDefault = defaultOutput();
+	s.monitoring = id && *id && strcmp(id, "default") != 0 ? id : s.systemDefault;
+	return s;
+}
+
+// "Desktop Audio" records whatever a device plays, the review included.
+bool Speakers::capturedBy(obs_source_t *source) const
+{
+	const char *type = obs_source_get_unversioned_id(source);
+	if (!type || !strstr(type, "output_capture") || strstr(type, "process"))
+		return false;
+	obs_data_t *d = obs_source_get_settings(source);
+	std::string id = obs_data_get_string(d, "device_id");
+	obs_data_release(d);
+	if (id.empty() || id == "default")
+		id = systemDefault;
+	return id == monitoring || id == monitoring + ".monitor"; // PulseAudio's name for it
+}
+
+void registerReviewType()
+{
+	static obs_source_info i = {};
+	i.id = "timeline_review";
+	i.type = OBS_SOURCE_TYPE_INPUT;
+	i.output_flags = OBS_SOURCE_AUDIO | OBS_SOURCE_CAP_DISABLED;
+	i.get_name = [](void *) { return "Timeline review"; };
+	i.create = [](obs_data_t *, obs_source_t *s) -> void * { return s; };
+	i.destroy = [](void *) {};
+	obs_register_source(&i);
+}
+
+// ---------------------------------------------------------------------------
+
+Review::Review(Host host) : host_(std::move(host))
+{
+	// Never put on an output channel or in a scene, so it can't be streamed.
+	speaker_ = obs_source_create_private("timeline_review", "Timeline review", nullptr);
+	obs_source_set_monitoring_type(speaker_, OBS_MONITORING_TYPE_MONITOR_ONLY);
+	obs_source_inc_active(speaker_);
+	pictureThread_ = std::thread([this] {
+		os_set_thread_name("timeline review");
+		pictureLoop();
+	});
+}
+
+Review::~Review()
+{
+	pause();
+	{
+		std::lock_guard<std::mutex> l(mutex_);
+		quit_ = true;
+	}
+	wake_.notify_all();
+	pictureThread_.join();
+	obs_source_dec_active(speaker_);
+	obs_source_release(speaker_);
+}
+
+void Review::play(int64_t from)
+{
+	pause();
+	offset_ = from - (int64_t)os_gettime_ns() - LEAD;
+	playing_ = true;
+	soundThread_ = std::thread([this, from] {
+		os_set_thread_name("timeline review sound");
+		soundLoop(from);
+	});
+}
+
+void Review::pause()
+{
+	if (playing_)
+		silentAt_ = (int64_t)os_gettime_ns() + 1500 * MS; // the speakers' own buffer
+	playing_ = false;
+	if (soundThread_.joinable())
+		soundThread_.join();
+}
+
+int64_t Review::position() const
+{
+	return (int64_t)os_gettime_ns() + offset_;
+}
+
+bool Review::audible() const
+{
+	return playing_ || (int64_t)os_gettime_ns() < silentAt_;
+}
+
+void Review::soundLoop(int64_t from)
+{
+	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
+	int64_t anchor = from - offset_; // when `from` is heard
+	int64_t done = 0;
+	auto give = [&](float *const *out, int64_t ts) {
+		obs_source_audio a = {};
+		a.data[0] = (const uint8_t *)out[0];
+		a.data[1] = (const uint8_t *)out[1];
+		a.frames = FRAMES;
+		a.speakers = SPEAKERS_STEREO;
+		a.format = AUDIO_FORMAT_FLOAT_PLANAR;
+		a.samples_per_sec = rate;
+		a.timestamp = (uint64_t)ts;
+		obs_source_output_audio(speaker_, &a);
+	};
+	std::vector<float> buf(FRAMES * 2);
+	float *out[2] = {buf.data(), buf.data() + FRAMES};
+	const int64_t block = (int64_t)FRAMES * SEC / rate;
+	// Silence first, so the speakers never run dry between two blocks.
+	for (int64_t ts = anchor - LEAD; ts + block <= anchor; ts += block)
+		give(out, ts);
+	while (playing_) {
+		const int64_t at = done / rate * SEC + done % rate * SEC / rate;
+		const int64_t now = (int64_t)os_gettime_ns();
+		if (anchor + at > now + LEAD) {
+			os_sleep_ms(3);
+			continue;
+		}
+		if (anchor + at < now - SEC) // the PC slept: leave out what was missed
+			done += (now - anchor - at) / block * (int64_t)FRAMES;
+		std::fill(buf.begin(), buf.end(), 0.0f);
+		const int only = only_;
+		host_.mix(from + at, out, FRAMES, only);
+		if (only < 0)
+			mixClips(from + at, out, FRAMES, rate);
+		give(out, anchor + at);
+		done += FRAMES;
+	}
+	clipSounds_.clear();
+}
+
+// Songs and effects as they will play at t. They run on their own copies of
+// the files, so what viewers hear is never touched.
+void Review::mixClips(int64_t t, float *const *out, size_t frames, uint32_t rate)
+{
+	const int64_t end = t + (int64_t)frames * SEC / rate;
+	std::map<int, Playing> still;
+	for (auto &c : host_.clips->list()) {
+		if (c.start >= end || c.end <= t)
+			continue;
+		auto it = clipSounds_.find(c.id);
+		Playing p;
+		if (it != clipSounds_.end() && it->second.start == c.start && std::llabs(it->second.next - t) < 5 * MS) {
+			p = std::move(it->second);
+		} else {
+			p.sound = std::make_unique<Music>(c.path, rate, false);
+			p.start = c.start;
+			p.sound->skipTo(t - c.start);
+		}
+		const size_t skip = c.start > t ? (size_t)((c.start - t) * rate / SEC) : 0;
+		float *at[2] = {out[0] + skip, out[1] + skip};
+		const float v = c.volume * host_.volume(c.lane);
+		p.sound->mixInto(at, frames - skip, v, c.end <= end ? 0.0f : v);
+		p.next = end;
+		still[c.id] = std::move(p);
+	}
+	clipSounds_ = std::move(still);
+}
+
+// ---------------------------------------------------------------------------
+// Pictures
+
+void Review::look(int track, int64_t t)
+{
+	{
+		std::lock_guard<std::mutex> l(mutex_);
+		if (track == wantTrack_ && t == wantTime_)
+			return;
+		wantTrack_ = track;
+		wantTime_ = t;
+		wanted_ = true;
+	}
+	wake_.notify_all();
+}
+
+SmallPicturePtr Review::seen(int track, int64_t t) const
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	return seen_ && seenTrack_ == track && std::llabs(seen_->ts - t) < 150 * MS ? seen_ : nullptr;
+}
+
+void Review::closeDecoder()
+{
+	avcodec_free_context(&codec_);
+}
+
+void Review::pictureLoop()
+{
+	AVPacket *packet = av_packet_alloc();
+	AVFrame *frame = av_frame_alloc(), *last = av_frame_alloc();
+	int track = -1;
+	int64_t decoded = NONE;
+	std::unique_lock<std::mutex> l(mutex_);
+	while (!quit_) {
+		if (!wanted_) {
+			wake_.wait(l);
+			continue;
+		}
+		wanted_ = false;
+		const int want = wantTrack_;
+		const int64_t t = wantTime_;
+		l.unlock();
+		// Carry on from the last picture if it is close behind; otherwise
+		// start again from the keyframe before t.
+		if (want != track || decoded == NONE || t < decoded || t > decoded + SEC) {
+			closeDecoder();
+			codec_ = host_.decoder(want);
+			track = want;
+			decoded = NONE;
+		}
+		bool fresh = false;
+		for (auto &p : codec_ ? host_.packets(want, decoded, t) : std::vector<Packet>()) {
+			if (av_new_packet(packet, (int)p.data->size()) != 0)
+				break;
+			memcpy(packet->data, p.data->data(), p.data->size());
+			packet->pts = packet->dts = p.ts;
+			if (p.key)
+				packet->flags |= AV_PKT_FLAG_KEY;
+			avcodec_send_packet(codec_, packet);
+			av_packet_unref(packet);
+			decoded = p.ts;
+			while (avcodec_receive_frame(codec_, frame) == 0) {
+				av_frame_unref(last);
+				av_frame_move_ref(last, frame);
+				fresh = true;
+			}
+		}
+		std::shared_ptr<SmallPicture> pic;
+		if (fresh) {
+			pic = std::make_shared<SmallPicture>();
+			pic->ts = last->pts;
+			pic->width = std::min(WIDTH, last->width);
+			pic->height = std::max(2, pic->width * last->height / last->width & ~1);
+			pic->bgrx.resize(size_t(pic->width) * pic->height * 4);
+			sws_ = sws_getCachedContext(sws_, last->width, last->height, (AVPixelFormat)last->format, pic->width,
+						    pic->height, AV_PIX_FMT_BGR0, SWS_BILINEAR, nullptr, nullptr, nullptr);
+			obs_video_info ovi;
+			if (obs_get_video_info(&ovi))
+				sws_setColorspaceDetails(sws_,
+							 sws_getCoefficients(ovi.colorspace == VIDEO_CS_601 ? SWS_CS_ITU601
+													    : SWS_CS_ITU709),
+							 ovi.range == VIDEO_RANGE_FULL, sws_getCoefficients(SWS_CS_DEFAULT), 1,
+							 0, 1 << 16, 1 << 16);
+			uint8_t *dst[4] = {pic->bgrx.data()};
+			int stride[4] = {pic->width * 4};
+			sws_scale(sws_, last->data, last->linesize, 0, last->height, dst, stride);
+			av_frame_unref(last);
+		}
+		l.lock();
+		if (pic) {
+			seen_ = pic;
+			seenTrack_ = want;
+		}
+		// Just recorded, still on its way through the encoder: ask again.
+		if (!wanted_ && !quit_ && (decoded == NONE || decoded < t - 50 * MS)) {
+			wake_.wait_for(l, std::chrono::milliseconds(100));
+			wanted_ = true;
+		}
+	}
+	l.unlock();
+	closeDecoder();
+	sws_freeContext(sws_);
+	av_packet_free(&packet);
+	av_frame_free(&frame);
+	av_frame_free(&last);
+}
+
+} // namespace tl

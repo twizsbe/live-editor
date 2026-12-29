@@ -136,6 +136,21 @@ bool Engine::start(const std::vector<obs_source_t *> &scenes, EngineSettings set
 	}
 	obs_source_release(current);
 	takeMissedScene();
+	Review::Host host;
+	host.mix = [this](int64_t t, float *const *out, size_t frames, int only) { mixScenes(t, out, frames, only); };
+	host.volume = [this](Lane l) { return (l == Lane::Music ? musicVolume_ : effectsVolume_).load(); };
+	host.packets = [this](int track, int64_t after, int64_t t) {
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		Track *k = find(track);
+		return k ? k->packets(after, t) : std::vector<Packet>();
+	};
+	host.decoder = [this](int track) {
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		Track *k = find(track);
+		return k ? k->newDecoder() : nullptr;
+	};
+	host.clips = &clips_;
+	review_ = std::make_unique<Review>(std::move(host));
 	mixer_ = std::thread([this] {
 		os_set_thread_name("timeline mixer");
 		mixLoop();
@@ -149,6 +164,11 @@ void Engine::stop()
 	if (!running_)
 		return;
 	running_ = false;
+	{
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		heard_ = nullptr;
+	}
+	review_.reset();
 	signal_handler_disconnect(obs_get_signal_handler(), "channel_change", onChannelChange, this);
 	obs_source_t *current = obs_get_output_source(0);
 	watch(current, false);
@@ -287,7 +307,51 @@ void Engine::audioTick(int track)
 			scenes.push_back({t->scene(), &t->audio()});
 		live = live_.get();
 	}
-	live->collect(scenes, playhead() - 2 * SEC);
+	std::function<bool(obs_source_t *)> leaveOut;
+	{
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		if (Review *r = heard_; r && r->audible())
+			leaveOut = [s = speakers_](obs_source_t *source) { return s.capturedBy(source); };
+	}
+	live->collect(scenes, playhead() - 2 * SEC, leaveOut);
+}
+
+std::string Engine::playReview(int64_t from)
+{
+	if (!running_ || !review_)
+		return "";
+	const Speakers speakers = Speakers::find();
+	{
+		std::lock_guard<std::mutex> l(tracksMutex_);
+		speakers_ = speakers;
+		heard_ = review_.get();
+	}
+	review_->play(std::clamp(from, std::max(playhead() + 300 * MS, startedAt_), liveEdge() - 300 * MS));
+
+	struct Search {
+		const Speakers &speakers;
+		std::string name;
+	} search{speakers, ""};
+	auto look = [](obs_source_t *, obs_source_t *s, void *param) {
+		auto *f = static_cast<Search *>(param);
+		if (f->name.empty() && f->speakers.capturedBy(s))
+			f->name = obs_source_get_name(s);
+	};
+	for (uint32_t i = 1; i < TOP_CHANNEL; i++)
+		if (obs_source_t *s = obs_get_output_source(i)) {
+			look(nullptr, s, &search);
+			obs_source_release(s);
+		}
+	std::lock_guard<std::mutex> l(tracksMutex_);
+	for (auto &t : tracks_)
+		obs_source_enum_active_tree(t->scene(), look, &search);
+	return search.name;
+}
+
+void Engine::pauseReview()
+{
+	if (review_)
+		review_->pause();
 }
 
 std::vector<std::string> Engine::soundEverywhere() const
@@ -320,10 +384,10 @@ size_t Engine::previewBytes() const
 	return previews_ ? previews_->bytes() : 0;
 }
 
-void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
+// The recorded sound at moment t, as edited; with `only`, just that track.
+void Engine::mixScenes(int64_t t, float *const *out, size_t frames, int only)
 {
 	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
-	const int64_t t = ts - settings_.delay;
 	// Sound can reach a little further back than the first picture.
 	if (t >= startedAt_) {
 		std::lock_guard<std::mutex> l(tracksMutex_);
@@ -336,6 +400,11 @@ void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
 		};
 		// Blocks are 10 ms, so a straight line between the two ends of
 		// a block is the fade itself.
+		if (only >= 0) {
+			if (Track *k = find(only))
+				k->audio().mixInto(t, out, frames, [](size_t) { return 1.0f; });
+			return;
+		}
 		const Mix a = share(t), b = share(t + len);
 		for (auto &k : tracks_) {
 			auto gain = [&](const Mix &m) {
@@ -349,6 +418,13 @@ void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
 		}
 		live_->everywhere().mixInto(t, out, frames, [](size_t) { return 1.0f; });
 	}
+}
+
+void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
+{
+	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
+	const int64_t t = ts - settings_.delay;
+	mixScenes(t, out, frames, -1);
 	const bool song = clips_.mixInto(t, out, frames, rate, musicVolume_, effectsVolume_);
 	clips_.prune(t - (HISTORY - 1) * settings_.delay);
 	std::lock_guard<std::mutex> l(musicMutex_);
@@ -551,6 +627,7 @@ void Engine::enumProgram(obs_source_enum_proc_t cb, void *param)
 
 void registerProgramType()
 {
+	registerReviewType();
 	static obs_source_info i = {};
 	i.id = "timeline_program";
 	i.type = OBS_SOURCE_TYPE_INPUT;
