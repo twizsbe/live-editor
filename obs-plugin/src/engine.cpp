@@ -295,7 +295,8 @@ void Engine::mixBlock(int64_t ts, float *const *out, size_t frames)
 {
 	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
 	const int64_t t = ts - settings_.delay;
-	{
+	// Sound can reach a little further back than the first picture.
+	if (t >= startedAt_) {
 		std::lock_guard<std::mutex> l(tracksMutex_);
 		const int64_t len = (int64_t)frames * SEC / rate;
 		auto share = [&](int64_t at) {

@@ -403,12 +403,13 @@ int main(int argc, char **argv)
 	obs_source_t *live = obs_source_create_private("fade_transition", "Fade", nullptr);
 	obs_transition_set(live, obs_scene_get_source(a));
 	obs_set_output_source(0, live);
+	Engine &e = Engine::get();
 	auto click = [&](obs_scene_t *s) {
 		obs_transition_start(live, OBS_TRANSITION_MODE_AUTO, 300, obs_scene_get_source(s));
-		return (int64_t)os_gettime_ns();
+		const int64_t now = (int64_t)os_gettime_ns();
+		return e.edl().blocks(now - SEC, now + SEC).back().start; // where the cut went
 	};
 
-	Engine &e = Engine::get();
 	const char *song = "timeline-test-music.wav";
 	const char *jingle = "timeline-test-sound.wav";
 	writeTone(song, MUSIC, 3); // loops seamlessly

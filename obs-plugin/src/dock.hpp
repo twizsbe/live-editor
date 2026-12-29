@@ -79,6 +79,10 @@ public:
 	void load();
 	void save();
 
+protected:
+	void dragEnterEvent(QDragEnterEvent *) override;
+	void dropEvent(QDropEvent *) override;
+
 public slots:
 	void start();
 	void stop();
@@ -90,6 +94,7 @@ private:
 	void rebuildSceneButtons();
 	void applyTransition();
 	void placeAtBottom();
+	void rememberTicks();
 	void pickMusic(const QString &path);
 	void say(const QString &text);
 

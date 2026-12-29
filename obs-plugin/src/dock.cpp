@@ -388,6 +388,7 @@ void TimelineView::leaveEvent(QEvent *)
 
 Dock::Dock(QWidget *parent) : QWidget(parent)
 {
+	setAcceptDrops(true);
 	auto *outer = new QVBoxLayout(this);
 	outer->setContentsMargins(6, 6, 6, 6);
 	pages_ = new QStackedWidget(this);
@@ -464,6 +465,8 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 
 	connect(start_, &QPushButton::clicked, this, &Dock::start);
 	connect(stopButton, &QPushButton::clicked, this, &Dock::askStop);
+	connect(scenes_, &QListWidget::itemChanged, this, &Dock::rememberTicks);
+	connect(scenes_->model(), &QAbstractItemModel::rowsMoved, this, &Dock::rememberTicks);
 	connect(view_, &TimelineView::refused, this, &Dock::say);
 	connect(transitions_, &QComboBox::currentIndexChanged, this, [this] { applyTransition(); });
 	connect(fadeMs_, &QSpinBox::valueChanged, this, [this] { applyTransition(); });
@@ -492,6 +495,21 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	showRunning(false);
 }
 
+// Without this, a file dropped beside the audio row would go to OBS, which
+// adds it to the current scene.
+void Dock::dragEnterEvent(QDragEnterEvent *ev)
+{
+	if (ev->mimeData()->hasUrls())
+		ev->acceptProposedAction();
+}
+
+void Dock::dropEvent(QDropEvent *ev)
+{
+	ev->acceptProposedAction();
+	say(Engine::get().running() ? tr("Drop songs and sounds on the timeline, at the moment they should play.")
+				    : tr("Start the timeline first, then drop songs and sounds on it."));
+}
+
 void Dock::say(const QString &text)
 {
 	status_->setText(text);
@@ -500,15 +518,14 @@ void Dock::say(const QString &text)
 
 void Dock::refreshScenes()
 {
-	// Keep the order and ticks already there; add what is new.
-	QStringList order, ticked;
-	for (int i = 0; i < scenes_->count(); i++) {
+	// Keep the order already there; add what is new. The ticks are remembered
+	// by name, so they survive OBS closing or switching scene collections.
+	QStringList order;
+	for (int i = 0; i < scenes_->count(); i++)
 		order << scenes_->item(i)->text();
-		if (scenes_->item(i)->checkState() == Qt::Checked)
-			ticked << scenes_->item(i)->text();
-	}
-	if (order.isEmpty())
-		order = ticked = savedScenes_;
+	for (const QString &n : savedScenes_)
+		if (!order.contains(n))
+			order << n;
 	QStringList names;
 	obs_frontend_source_list list = {};
 	obs_frontend_get_scenes(&list);
@@ -518,14 +535,23 @@ void Dock::refreshScenes()
 	for (const QString &n : names)
 		if (!order.contains(n))
 			order << n;
+	QSignalBlocker block(scenes_);
 	scenes_->clear();
 	for (const QString &n : order) {
 		if (!names.contains(n))
 			continue;
 		auto *item = new QListWidgetItem(n, scenes_);
 		item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable | Qt::ItemIsDragEnabled);
-		item->setCheckState(ticked.contains(n) ? Qt::Checked : Qt::Unchecked);
+		item->setCheckState(savedScenes_.contains(n) ? Qt::Checked : Qt::Unchecked);
 	}
+}
+
+void Dock::rememberTicks()
+{
+	savedScenes_.clear();
+	for (int i = 0; i < scenes_->count(); i++)
+		if (scenes_->item(i)->checkState() == Qt::Checked)
+			savedScenes_ << scenes_->item(i)->text();
 }
 
 void Dock::refreshTransitions()
@@ -703,6 +729,7 @@ void Dock::load()
 			pickMusic(song);
 		obs_data_release(d);
 	}
+	scenes_->clear();
 	refreshScenes();
 	if (placed_)
 		return;
@@ -719,11 +746,7 @@ void Dock::save()
 	obs_data_set_int(d, "volume", volume_->value());
 	obs_data_set_int(d, "fade_ms", fadeMs_->value());
 	obs_data_set_string(d, "music", musicPath_.toUtf8().constData());
-	QStringList ticked;
-	for (int i = 0; i < scenes_->count(); i++)
-		if (scenes_->item(i)->checkState() == Qt::Checked)
-			ticked << scenes_->item(i)->text();
-	obs_data_set_string(d, "scenes", ticked.join('\n').toUtf8().constData());
+	obs_data_set_string(d, "scenes", savedScenes_.join('\n').toUtf8().constData());
 	char *dir = obs_module_config_path("");
 	os_mkdirs(dir);
 	bfree(dir);
